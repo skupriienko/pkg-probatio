@@ -1,0 +1,13 @@
+[package]
+name = "pkg-probatio-worker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Serhii Kupriienko <61395455+skupriienko@users.noreply.github.com>"]
+homepage = "https://skupriienko.github.io/#tab-formal-verify"
+repository = "https://github.com/skupriienko/pkg-probatio"
+description = "Pure Safe Rust polyglot package-building Galois MUS, binary closure, build-log autopsy, revdep bisimulation, and anti-XZ notary worker."
+keywords = ["packaging", "reproducible", "supply-chain", "cross-compile", "mcp"]
+categories = ["command-line-utilities", "development-tools", "security"]
+
+[dependencies]

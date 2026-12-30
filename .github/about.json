@@ -1,0 +1,22 @@
+{
+  "name": "pkg-probatio",
+  "description": "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover: 3-stratum BUILD/HOST/RUN Galois MUS solver, binary archive relocation & symbol-closure auditor, CI build-log autopsy, sterile revdep bisimulator, and anti-XZ notary.",
+  "topics": [
+    "build-systems",
+    "ci-cd",
+    "cross-compilation",
+    "deterministic",
+    "formal-verification",
+    "mcp",
+    "model-context-protocol",
+    "package-management",
+    "polyglot",
+    "python",
+    "reproducible-builds",
+    "rust",
+    "software-supply-chain",
+    "zero-dependency"
+  ],
+  "license": "Apache-2.0",
+  "version": "0.1.0"
+}

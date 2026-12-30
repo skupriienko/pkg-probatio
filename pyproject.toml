@@ -1,0 +1,104 @@
+[build-system]
+requires = ["setuptools>=75.0.0", "wheel>=0.44.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pkg-probatio"
+version = "0.1.0"
+description = "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover: 3-stratum BUILD/HOST/RUN Galois MUS solver, binary archive relocation & symbol-closure auditor, CI build-log autopsy, sterile revdep bisimulator, and anti-XZ notary."
+readme = "README.md"
+authors = [
+    { name = "Serhii Kupriienko", email = "61395455+skupriienko@users.noreply.github.com" }
+]
+maintainers = [
+    { name = "Serhii Kupriienko", email = "61395455+skupriienko@users.noreply.github.com" }
+]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = [
+    "build-systems",
+    "ci-cd",
+    "cross-compilation",
+    "deterministic",
+    "formal-verification",
+    "mcp",
+    "model-context-protocol",
+    "package-management",
+    "polyglot",
+    "python",
+    "reproducible-builds",
+    "rust",
+    "software-supply-chain",
+    "zero-dependency",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Security",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "hypothesis>=6.100.0",
+    "ruff>=0.11.0",
+    "mypy>=1.14.0",
+    "bandit>=1.7.0",
+    "build>=1.2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/skupriienko/pkg-probatio"
+Documentation = "https://skupriienko.github.io/#tab-formal-verify"
+Repository = "https://github.com/skupriienko/pkg-probatio.git"
+Issues = "https://github.com/skupriienko/pkg-probatio/issues"
+
+[project.scripts]
+pkg-probatio = "pkg_probatio.cli:main"
+pkg-probatio-mcp = "pkg_probatio.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pkg_probatio = ["py.typed", "_bin/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-W error"
+pythonpath = ["src"]
+cache_dir = "/tmp/pkg-probatio-pytest-cache"
+markers = ["fuzz_long: long-running fuzzing"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+cache-dir = "/tmp/pkg-probatio-ruff-cache"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pkg_probatio"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+cache_dir = "/tmp/pkg-probatio-mypy-cache"

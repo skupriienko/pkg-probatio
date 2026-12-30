@@ -1,0 +1,94 @@
+apiVersion: ofs/v1
+kind: SoftwareFactory
+metadata:
+  name: pkg-probatio
+  mode: single
+  archetype: oss-rust-hybrid
+  description: >-
+    Zero-dependency Python and Pure Safe Rust universal polyglot package-building
+    prover: 3-stratum BUILD/HOST/RUN Galois MUS solver, binary archive relocation
+    & symbol-closure auditor, CI build-log autopsy, sterile revdep bisimulator,
+    and anti-XZ notary.
+  tags:
+    - build-systems
+    - ci-cd
+    - cross-compilation
+    - deterministic
+    - formal-verification
+    - mcp
+    - model-context-protocol
+    - package-management
+    - polyglot
+    - python
+    - reproducible-builds
+    - rust
+    - software-supply-chain
+    - zero-dependency
+  private_quarantined: false
+  allow_public_release: true
+  wire_protocol: harness-pack/v1.1
+  accepted_protocols:
+    - harness-pack/v1
+    - harness-pack/v1.1
+  andon_quarantine_on_failure: true
+  evidence_bundle_required: true
+  repos:
+    - pkg-probatio
+workers:
+  - id: builder
+    role: implementer
+    harness: antigravity
+    write_set:
+      - src/
+      - rust/
+      - pyproject.toml
+      - factory.yaml
+  - id: verifier
+    role: independent_verifier
+    harness: antigravity
+    write_set:
+      - tests/
+stages:
+  - id: intake
+    order: 1
+    isolated_context: true
+  - id: implement
+    order: 2
+    isolated_context: true
+  - id: holdout-qa
+    order: 3
+    isolated_context: true
+  - id: release
+    order: 4
+    isolated_context: true
+runners:
+  - id: local-sandbox
+    type: process
+    worktree_isolation: true
+    network_egress: false
+scorers:
+  - id: det-pytest
+    type: deterministic
+    command: pytest
+    order: 1
+    required: true
+  - id: det-ruff
+    type: deterministic
+    command: ruff
+    order: 2
+    required: true
+  - id: det-mypy
+    type: deterministic
+    command: mypy
+    order: 3
+    required: true
+  - id: det-cargo-test
+    type: deterministic
+    command: cargo test
+    order: 4
+    required: true
+  - id: det-cargo-clippy
+    type: deterministic
+    command: cargo clippy
+    order: 5
+    required: true
