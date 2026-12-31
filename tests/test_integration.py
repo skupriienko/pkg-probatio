@@ -156,7 +156,7 @@ def test_mcp_server_12_tools_and_8k_wire_compaction(
 ) -> None:
     assert run_self_test() == 0
     self_out = json.loads(capsys.readouterr().out)
-    assert self_out == {"ok": True, "tools": 12}
+    assert self_out == {"ok": True, "tools": 17}
 
     list_resp = handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
     names = [t["name"] for t in list_resp["result"]["tools"]]
@@ -173,6 +173,11 @@ def test_mcp_server_12_tools_and_8k_wire_compaction(
         "pkg_probatio_prove_waves",
         "pkg_probatio_prove_script",
         "pkg_probatio_bisect_builds",
+        "pkg_probatio_prove_sysroot",
+        "pkg_probatio_prove_pip_bridge",
+        "pkg_probatio_prove_recipe_v1",
+        "pkg_probatio_prove_clobber",
+        "pkg_probatio_prove_provenance",
     ]
 
     # Force a huge autopsy response (> 8,000 chars raw) to verify <= 8,000 char wire compaction.

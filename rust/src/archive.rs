@@ -1758,31 +1758,59 @@ fn find_py_build_tag(s: &str) -> Option<(String, bool)> {
     None
 }
 
-fn detect_conda_python_variant(meta: &CondaMeta) -> (Option<String>, Option<bool>) {
-    if let Some((ver, is_ft)) = find_py_build_tag(&meta.build) {
-        return (Some(ver), Some(is_ft));
+pub fn format_bomb_hint(max_archive_bytes: usize) -> String {
+    const HARD_CAP: usize = 1_073_741_824;
+    if max_archive_bytes < HARD_CAP {
+        let suggested = max_archive_bytes.saturating_mul(2).clamp(1, HARD_CAP);
+        format!("pass --max-archive-bytes >= {suggested} for this trusted artifact")
+    } else {
+        format!(
+            "artifact exceeds hard cap ({HARD_CAP} bytes), member limit, or max_expansion_ratio"
+        )
     }
+}
+
+fn detect_conda_python_variant(meta: &CondaMeta) -> (Option<String>, Option<bool>) {
+    let build_tag = find_py_build_tag(&meta.build);
+    let build_ver = build_tag.as_ref().map(|(v, _)| v.clone());
+    let build_has_t = build_tag.as_ref().is_some_and(|(_, t)| *t);
+
     for dep in &meta.depends {
+        let pkg_name = extract_dep_pkg_name(dep);
         let low = dep.to_ascii_lowercase();
-        if low.contains("python-freethreading") {
-            let ver = low.find("3.").and_then(|pos| {
-                let digits: String = low[pos + 2..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if digits.is_empty() {
-                    None
-                } else {
-                    Some(format!("3.{digits}"))
-                }
-            });
+        if low.contains("python-freethreading") || pkg_name.contains("freethreading") {
+            let ver = low
+                .find("3.")
+                .and_then(|pos| {
+                    let digits: String = low[pos + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if digits.is_empty() {
+                        None
+                    } else {
+                        Some(format!("3.{digits}"))
+                    }
+                })
+                .or_else(|| build_ver.clone());
             return (ver, Some(true));
         }
-        if low.starts_with("python_abi") {
-            if let Some((ver, is_ft)) = find_py_build_tag(&low) {
-                return (Some(ver), Some(is_ft));
+        if pkg_name == "python_abi" {
+            if let Some((ver, has_t)) = find_py_build_tag(&low) {
+                return (Some(ver), Some(has_t));
             }
         }
+        if pkg_name == "python" {
+            let parts: Vec<&str> = low.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Some((ver, has_t)) = find_py_build_tag(parts[2]) {
+                    return (Some(ver), Some(has_t));
+                }
+            }
+        }
+    }
+    if build_tag.is_some() {
+        return (build_ver, if build_has_t { Some(true) } else { None });
     }
     (None, None)
 }
@@ -1919,22 +1947,24 @@ pub fn verify_conda_variant_witness(
                         }
                     }
                 }
-                if let Some((so_ver, so_t)) = find_ext_tag(p, ".cpython-3") {
-                    if (ft != so_t) || py_ver.as_deref().is_some_and(|pv| pv != so_ver) {
-                        let mut v = BTreeMap::new();
-                        v.insert(
-                            "check".to_string(),
-                            JsonVal::Str(
-                                if ft {
-                                    "freethreaded_abi_tag_mismatch"
-                                } else {
-                                    "gil_abi_tag_mismatch"
-                                }
-                                .to_string(),
-                            ),
-                        );
-                        v.insert("member".to_string(), JsonVal::Str(p.to_string()));
-                        violations.push(JsonVal::Obj(v));
+                if is_compiled_ext(p) {
+                    if let Some((so_ver, so_t)) = find_ext_tag(p, ".cpython-3") {
+                        if (ft != so_t) || py_ver.as_deref().is_some_and(|pv| pv != so_ver) {
+                            let mut v = BTreeMap::new();
+                            v.insert(
+                                "check".to_string(),
+                                JsonVal::Str(
+                                    if ft {
+                                        "freethreaded_abi_tag_mismatch"
+                                    } else {
+                                        "gil_abi_tag_mismatch"
+                                    }
+                                    .to_string(),
+                                ),
+                            );
+                            v.insert("member".to_string(), JsonVal::Str(p.to_string()));
+                            violations.push(JsonVal::Obj(v));
+                        }
                     }
                 }
                 if p.to_ascii_lowercase().ends_with(".pyd") {
@@ -1945,6 +1975,70 @@ pub fn verify_conda_variant_witness(
                                 "check".to_string(),
                                 JsonVal::Str(
                                     if ft {
+                                        "freethreaded_abi_tag_mismatch"
+                                    } else {
+                                        "gil_abi_tag_mismatch"
+                                    }
+                                    .to_string(),
+                                ),
+                            );
+                            v.insert("member".to_string(), JsonVal::Str(p.to_string()));
+                            violations.push(JsonVal::Obj(v));
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(ref exp_v) = py_ver {
+        if noarch != "python" {
+            let is_win = subdir.starts_with("win-");
+            for &p in &paths {
+                if !is_win {
+                    if let Some((obs_ver, obs_t)) = parse_site_pkg_dir(p) {
+                        if &obs_ver != exp_v {
+                            let suffix = if obs_t { "t" } else { "" };
+                            let mut v = BTreeMap::new();
+                            v.insert(
+                                "check".to_string(),
+                                JsonVal::Str("python_version_site_packages_mismatch".to_string()),
+                            );
+                            v.insert(
+                                "expected_prefix".to_string(),
+                                JsonVal::Str(format!("lib/python{exp_v}{suffix}/site-packages/")),
+                            );
+                            v.insert("member".to_string(), JsonVal::Str(p.to_string()));
+                            violations.push(JsonVal::Obj(v));
+                        }
+                    }
+                }
+                if is_compiled_ext(p) {
+                    if let Some((so_ver, so_t)) = find_ext_tag(p, ".cpython-3") {
+                        if &so_ver != exp_v {
+                            let mut v = BTreeMap::new();
+                            v.insert(
+                                "check".to_string(),
+                                JsonVal::Str(
+                                    if so_t {
+                                        "freethreaded_abi_tag_mismatch"
+                                    } else {
+                                        "gil_abi_tag_mismatch"
+                                    }
+                                    .to_string(),
+                                ),
+                            );
+                            v.insert("member".to_string(), JsonVal::Str(p.to_string()));
+                            violations.push(JsonVal::Obj(v));
+                        }
+                    }
+                }
+                if p.to_ascii_lowercase().ends_with(".pyd") {
+                    if let Some((pyd_ver, pyd_t)) = find_ext_tag(p, ".cp3") {
+                        if &pyd_ver != exp_v {
+                            let mut v = BTreeMap::new();
+                            v.insert(
+                                "check".to_string(),
+                                JsonVal::Str(
+                                    if pyd_t {
                                         "freethreaded_abi_tag_mismatch"
                                     } else {
                                         "gil_abi_tag_mismatch"
@@ -1977,4 +2071,43 @@ pub fn verify_conda_variant_witness(
         is_ft.map_or(JsonVal::Null, JsonVal::Bool),
     );
     Some(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_conda_python_variant_prefers_python_abi_over_build_hash() {
+        let meta = CondaMeta {
+            subdir: "linux-64".to_string(),
+            build: "py314h5748e39_1".to_string(),
+            noarch: String::new(),
+            depends: vec![
+                "python >=3.14,<3.15.0a0".to_string(),
+                "python_abi 3.14.* *_cp314t".to_string(),
+            ],
+            ..CondaMeta::default()
+        };
+        let (ver, is_ft) = detect_conda_python_variant(&meta);
+        assert_eq!(ver.as_deref(), Some("3.14"));
+        assert_eq!(is_ft, Some(true));
+
+        let mems = vec![ArchiveMember {
+            path: "lib/python3.14t/site-packages/numcore/_kern.cpython-314t-x86_64-linux-gnu.so"
+                .to_string(),
+            kind: "file".to_string(),
+            link_target: String::new(),
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            data: Vec::new(),
+            extra_scan: Vec::new(),
+            declared_sha256: String::new(),
+            precomputed_data_sha256: None,
+            digest_only: false,
+        }];
+        assert!(verify_conda_variant_witness(&meta, &mems).is_none());
+    }
 }

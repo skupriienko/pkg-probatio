@@ -8,7 +8,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use crate::archive::{
-    load_archive_from_path, strip_dot_slash, ArchiveLoadError, CondaMeta, MAX_ARCHIVE_MEMBERS,
+    format_bomb_hint, load_archive_from_path, strip_dot_slash, ArchiveLoadError, CondaMeta,
+    MAX_ARCHIVE_MEMBERS,
 };
 use crate::inflate::{inflate_gzip, inflate_raw};
 use crate::json::{
@@ -19,7 +20,7 @@ use crate::sha256::{hex_decode, sha256_hex};
 use crate::zstd::{decompress_zstd, is_zstd_frame};
 
 const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
-const DEFAULT_MAX_ARCHIVE_BYTES: usize = 67_108_864;
+const DEFAULT_MAX_ARCHIVE_BYTES: usize = 536_870_912;
 const DEFAULT_MAX_EXPANSION_RATIO: usize = 32;
 const HARD_MAX_ARCHIVE_BYTES: usize = 1_073_741_824;
 
@@ -2596,6 +2597,14 @@ pub fn handle_bisect_builds(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
                         let mut w = BTreeMap::new();
                         w.insert("side".to_string(), JsonVal::Str("left".to_string()));
                         w.insert("detail".to_string(), JsonVal::Str(detail));
+                        w.insert(
+                            "hint".to_string(),
+                            JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+                        );
+                        w.insert(
+                            "max_archive_bytes".to_string(),
+                            JsonVal::Int(max_archive_bytes as i64),
+                        );
                         return make_bisect_error_resp(
                             policy,
                             &build_prefixes,
@@ -2656,6 +2665,14 @@ pub fn handle_bisect_builds(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
                         let mut w = BTreeMap::new();
                         w.insert("side".to_string(), JsonVal::Str("right".to_string()));
                         w.insert("detail".to_string(), JsonVal::Str(detail));
+                        w.insert(
+                            "hint".to_string(),
+                            JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+                        );
+                        w.insert(
+                            "max_archive_bytes".to_string(),
+                            JsonVal::Int(max_archive_bytes as i64),
+                        );
                         return make_bisect_error_resp(
                             policy,
                             &build_prefixes,

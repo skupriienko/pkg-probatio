@@ -8,13 +8,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use crate::archive::{
-    load_archive_from_path, strip_dot_slash, ArchiveLoadError, MAX_ARCHIVE_MEMBERS,
+    format_bomb_hint, load_archive_from_path, strip_dot_slash, ArchiveLoadError,
+    MAX_ARCHIVE_MEMBERS,
 };
 use crate::json::{as_arr, as_bool, as_int, as_str, as_str_vec, to_canonical_json, JsonVal};
 use crate::payload::{is_escaping_link, is_unsafe_member_path, ArchiveMember};
 use crate::sha256::{hex_decode, sha256_hex};
 
-const DEFAULT_MAX_ARCHIVE_BYTES: usize = 67_108_864;
+const DEFAULT_MAX_ARCHIVE_BYTES: usize = 536_870_912;
 const DEFAULT_MAX_EXPANSION_RATIO: usize = 32;
 const HARD_MAX_ARCHIVE_BYTES: usize = 1_073_741_824;
 const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
@@ -157,6 +158,28 @@ fn is_abi3_path(low: &str) -> bool {
         .any(|tok| low.contains(tok))
 }
 
+fn is_compiled_extension_member(low_path: &str) -> bool {
+    low_path.ends_with(".so")
+        || low_path.ends_with(".pyd")
+        || low_path.ends_with(".dll")
+        || low_path.ends_with(".dylib")
+        || low_path.contains(".so.")
+}
+
+fn extract_dep_pkg_name_ft(spec: &str) -> String {
+    let mut s = spec.trim();
+    if let Some((_, after)) = s.rsplit_once("::") {
+        s = after;
+    }
+    let mut tok = s.split_whitespace().next().unwrap_or("");
+    for sep in ['<', '>', '=', '!', '~'] {
+        if let Some((head, _)) = tok.split_once(sep) {
+            tok = head;
+        }
+    }
+    tok.trim().to_ascii_lowercase()
+}
+
 fn resolve_target_abi(
     req_abi: &str,
     conda_build: &str,
@@ -169,19 +192,18 @@ fn resolve_target_abi(
         return (norm_req, is_ft, minor);
     }
 
-    if !conda_build.is_empty() {
-        if let Some((minor, is_ft)) = find_py_build_tag(conda_build) {
-            let abi = if is_ft {
-                format!("cp3{minor}t")
-            } else {
-                format!("cp3{minor}")
-            };
-            return (abi, is_ft, Some(minor));
-        }
-    }
+    let build_tag = if conda_build.is_empty() {
+        None
+    } else {
+        find_py_build_tag(conda_build)
+    };
+    let build_minor = build_tag.as_ref().map(|(m, _)| m.clone());
+    let build_has_t = build_tag.as_ref().is_some_and(|(_, t)| *t);
+
     for dep in conda_depends {
+        let pkg_name = extract_dep_pkg_name_ft(dep);
         let low = dep.to_ascii_lowercase();
-        if low.contains("python-freethreading") {
+        if low.contains("python-freethreading") || pkg_name.contains("freethreading") {
             if let Some(pos) = low.find("3.") {
                 let digits: String = low[pos + 2..]
                     .chars()
@@ -191,9 +213,12 @@ fn resolve_target_abi(
                     return (format!("cp3{digits}t"), true, Some(digits));
                 }
             }
+            if let Some(ref bm) = build_minor {
+                return (format!("cp3{bm}t"), true, Some(bm.clone()));
+            }
             return ("cp313t".to_string(), true, None);
         }
-        if low.starts_with("python_abi") {
+        if pkg_name == "python_abi" {
             if let Some((minor, is_ft)) = find_py_build_tag(&low) {
                 let abi = if is_ft {
                     format!("cp3{minor}t")
@@ -202,6 +227,25 @@ fn resolve_target_abi(
                 };
                 return (abi, is_ft, Some(minor));
             }
+        }
+        if pkg_name == "python" {
+            let parts: Vec<&str> = low.split_whitespace().collect();
+            if parts.len() >= 3 {
+                if let Some((minor, is_ft)) = find_py_build_tag(parts[2]) {
+                    let abi = if is_ft {
+                        format!("cp3{minor}t")
+                    } else {
+                        format!("cp3{minor}")
+                    };
+                    return (abi, is_ft, Some(minor));
+                }
+            }
+        }
+    }
+
+    if let Some(ref bm) = build_minor {
+        if build_has_t {
+            return (format!("cp3{bm}t"), true, Some(bm.clone()));
         }
     }
 
@@ -212,17 +256,19 @@ fn resolve_target_abi(
         if let Some((minor, true)) = parse_site_pkg_dir(p) {
             return (format!("cp3{minor}t"), true, Some(minor));
         }
-        if let Some((minor, true)) = find_ext_tag(p, ".cpython-3") {
-            return (format!("cp3{minor}t"), true, Some(minor));
-        }
         let low = p.to_ascii_lowercase();
-        if low.ends_with(".pyd") {
-            if let Some((minor, true)) = find_ext_tag(p, ".cp3") {
+        if is_compiled_extension_member(&low) {
+            if let Some((minor, true)) = find_ext_tag(p, ".cpython-3") {
                 return (format!("cp3{minor}t"), true, Some(minor));
             }
-        }
-        if is_abi3t_path(&low) {
-            return ("abi3t".to_string(), true, None);
+            if low.ends_with(".pyd") {
+                if let Some((minor, true)) = find_ext_tag(p, ".cp3") {
+                    return (format!("cp3{minor}t"), true, Some(minor));
+                }
+            }
+            if is_abi3t_path(&low) {
+                return ("abi3t".to_string(), true, None);
+            }
         }
     }
 
@@ -230,14 +276,21 @@ fn resolve_target_abi(
         if let Some((minor, false)) = parse_site_pkg_dir(p) {
             return (format!("cp3{minor}"), false, Some(minor));
         }
-        if let Some((minor, false)) = find_ext_tag(p, ".cpython-3") {
-            return (format!("cp3{minor}"), false, Some(minor));
-        }
-        if p.to_ascii_lowercase().ends_with(".pyd") {
-            if let Some((minor, false)) = find_ext_tag(p, ".cp3") {
+        let low = p.to_ascii_lowercase();
+        if is_compiled_extension_member(&low) {
+            if let Some((minor, false)) = find_ext_tag(p, ".cpython-3") {
                 return (format!("cp3{minor}"), false, Some(minor));
             }
+            if low.ends_with(".pyd") {
+                if let Some((minor, false)) = find_ext_tag(p, ".cp3") {
+                    return (format!("cp3{minor}"), false, Some(minor));
+                }
+            }
         }
+    }
+
+    if let Some(bm) = build_minor {
+        return (format!("cp3{bm}"), false, Some(bm));
     }
 
     ("auto".to_string(), false, None)
@@ -1905,25 +1958,8 @@ fn prove_freethread_resolved(
                     });
                 }
             }
-            if let Some((obs_minor, obs_t)) = find_ext_tag(norm, ".cpython-3") {
-                if !obs_t {
-                    hazards.push(Hazard {
-                        reason_code: "BLACK_FREETHREAD_LAYOUT_MISMATCH".to_string(),
-                        member: m.path.clone(),
-                        line: 0,
-                        detail: "gil_extension_tag_in_freethread_package".to_string(),
-                    });
-                } else if expected_minor.as_deref().is_some_and(|em| em != obs_minor) {
-                    hazards.push(Hazard {
-                        reason_code: "BLACK_FREETHREAD_LAYOUT_MISMATCH".to_string(),
-                        member: m.path.clone(),
-                        line: 0,
-                        detail: "extension_minor_version_mismatch".to_string(),
-                    });
-                }
-            }
-            if low.ends_with(".pyd") {
-                if let Some((obs_minor, obs_t)) = find_ext_tag(norm, ".cp3") {
+            if is_compiled_extension_member(&low) {
+                if let Some((obs_minor, obs_t)) = find_ext_tag(norm, ".cpython-3") {
                     if !obs_t {
                         hazards.push(Hazard {
                             reason_code: "BLACK_FREETHREAD_LAYOUT_MISMATCH".to_string(),
@@ -1940,23 +1976,42 @@ fn prove_freethread_resolved(
                         });
                     }
                 }
-            }
-            if is_abi3t_path(&low) {
-                if !allow_pep803_abi3t {
+                if low.ends_with(".pyd") {
+                    if let Some((obs_minor, obs_t)) = find_ext_tag(norm, ".cp3") {
+                        if !obs_t {
+                            hazards.push(Hazard {
+                                reason_code: "BLACK_FREETHREAD_LAYOUT_MISMATCH".to_string(),
+                                member: m.path.clone(),
+                                line: 0,
+                                detail: "gil_extension_tag_in_freethread_package".to_string(),
+                            });
+                        } else if expected_minor.as_deref().is_some_and(|em| em != obs_minor) {
+                            hazards.push(Hazard {
+                                reason_code: "BLACK_FREETHREAD_LAYOUT_MISMATCH".to_string(),
+                                member: m.path.clone(),
+                                line: 0,
+                                detail: "extension_minor_version_mismatch".to_string(),
+                            });
+                        }
+                    }
+                }
+                if is_abi3t_path(&low) {
+                    if !allow_pep803_abi3t {
+                        hazards.push(Hazard {
+                            reason_code: "BLACK_FREETHREAD_ABI3_INCOMPATIBLE".to_string(),
+                            member: m.path.clone(),
+                            line: 0,
+                            detail: "pep803_abi3t_requires_allow_pep803_abi3t".to_string(),
+                        });
+                    }
+                } else if is_abi3_path(&low) {
                     hazards.push(Hazard {
                         reason_code: "BLACK_FREETHREAD_ABI3_INCOMPATIBLE".to_string(),
                         member: m.path.clone(),
                         line: 0,
-                        detail: "pep803_abi3t_requires_allow_pep803_abi3t".to_string(),
+                        detail: "abi3_incompatible_with_freethreaded_python".to_string(),
                     });
                 }
-            } else if is_abi3_path(&low) {
-                hazards.push(Hazard {
-                    reason_code: "BLACK_FREETHREAD_ABI3_INCOMPATIBLE".to_string(),
-                    member: m.path.clone(),
-                    line: 0,
-                    detail: "abi3_incompatible_with_freethreaded_python".to_string(),
-                });
             }
         }
 
@@ -2279,6 +2334,14 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
                 );
                 let mut w = BTreeMap::new();
                 w.insert("detail".to_string(), JsonVal::Str(detail));
+                w.insert(
+                    "hint".to_string(),
+                    JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+                );
+                w.insert(
+                    "max_archive_bytes".to_string(),
+                    JsonVal::Int(max_archive_bytes as i64),
+                );
                 return finalize_ft_response(
                     &artifact_sha256,
                     &in_sha,
@@ -2329,6 +2392,14 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
                 );
                 let mut w = BTreeMap::new();
                 w.insert("detail".to_string(), JsonVal::Str(detail));
+                w.insert(
+                    "hint".to_string(),
+                    JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+                );
+                w.insert(
+                    "max_archive_bytes".to_string(),
+                    JsonVal::Int(max_archive_bytes as i64),
+                );
                 return finalize_ft_response(
                     &artifact_sha256,
                     &in_sha,
@@ -2376,6 +2447,8 @@ pub fn handle_prove_freethread(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
     let conda_depends = as_str_vec(obj, "conda_depends");
 
     if as_arr(obj, "members").len() > MAX_ARCHIVE_MEMBERS {
+        let max_arc = as_int(obj, "max_archive_bytes", DEFAULT_MAX_ARCHIVE_BYTES as i64)
+            .clamp(1, HARD_MAX_ARCHIVE_BYTES as i64) as usize;
         let in_sha = compute_pre_ir_sha(
             &artifact_sha256,
             target_abi_req,
@@ -2386,6 +2459,11 @@ pub fn handle_prove_freethread(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
         w.insert(
             "detail".to_string(),
             JsonVal::Str("archive_expansion_limit_exceeded".to_string()),
+        );
+        w.insert("hint".to_string(), JsonVal::Str(format_bomb_hint(max_arc)));
+        w.insert(
+            "max_archive_bytes".to_string(),
+            JsonVal::Int(max_arc as i64),
         );
         return finalize_ft_response(
             &artifact_sha256,
@@ -2479,5 +2557,15 @@ mod tests {
         let res2 = handle_prove_freethread(&parse_obj(req_abi3));
         let JsonVal::Obj(ref m2) = res2 else { panic!("obj") };
         assert_eq!(as_str(m2, "reason_code"), "BLACK_FREETHREAD_ABI3_INCOMPATIBLE");
+    }
+
+    #[test]
+    fn test_pyc_cache_files_ignored_for_extension_tag_check() {
+        let req = r#"{"cmd":"prove_freethread","target_abi":"auto","conda_build":"py314h5748e39_1","conda_depends":["python >=3.14,<3.15.0a0","python_abi 3.14.* *_cp314t"],"members":[{"path":"lib/python3.14t/site-packages/numcore/__pycache__/__config__.cpython-314.pyc","kind":"file","data_hex":"cb0d0d0a"},{"path":"lib/python3.14t/site-packages/numcore/__init__.py","kind":"file","data_hex":"783d31"}]}"#;
+        let res = handle_prove_freethread(&parse_obj(req));
+        let JsonVal::Obj(ref m) = res else { panic!("obj") };
+        assert_eq!(as_str(m, "verdict"), "WHITE");
+        assert_eq!(as_str(m, "reason_code"), "WHITE_FREETHREAD_SAFE");
+        assert_eq!(as_str(m, "target_abi"), "cp314t");
     }
 }

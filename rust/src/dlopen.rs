@@ -8,20 +8,143 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use crate::archive::{
-    derive_conda_metadata, load_archive_from_path, strip_dot_slash, ArchiveLoadError,
-    DEFAULT_SYS_ALLOWLIST, MAX_ARCHIVE_MEMBERS,
+    derive_conda_metadata, format_bomb_hint, load_archive_from_path, strip_dot_slash,
+    ArchiveLoadError, DEFAULT_SYS_ALLOWLIST, MAX_ARCHIVE_MEMBERS,
 };
 use crate::inflate::extract_pyc_zlib_payloads;
-use crate::json::{as_arr, as_int, as_str, as_str_vec, to_canonical_json, JsonVal};
+use crate::json::{as_arr, as_bool, as_int, as_str, as_str_vec, to_canonical_json, JsonVal};
 use crate::payload::{is_escaping_link, is_unsafe_member_path, ArchiveMember};
 use crate::sha256::{hex_decode, sha256_hex};
 
-const DEFAULT_MAX_ARCHIVE_BYTES: usize = 67_108_864;
+const DEFAULT_MAX_ARCHIVE_BYTES: usize = 536_870_912;
 const DEFAULT_MAX_EXPANSION_RATIO: usize = 32;
 const HARD_MAX_ARCHIVE_BYTES: usize = 1_073_741_824;
 const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
 const MAX_PREFIX_SET_SIZE: usize = 32;
 const MAX_BINARY_SYMBOLS: usize = 65_536;
+
+const DLOPEN_EXTRA_SYS_ALLOWLIST: &[&str] = &[
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "libpthread.so",
+    "librt.so",
+    "libutil.so",
+    "libutil.so.1",
+    "libresolv.so",
+    "libresolv.so.2",
+    "libnsl.so.1",
+    "ld64.so.2",
+    "ld64.so.1",
+    "libsystem.dylib",
+    "libc.dylib",
+    "libm.dylib",
+    "libdl.dylib",
+    "libpthread.dylib",
+    "libresolv.dylib",
+    "libutil.dylib",
+    "libobjc.a.dylib",
+    "libz.1.dylib",
+    "corefoundation",
+    "foundation",
+    "security",
+    "systemconfiguration",
+    "accelerate",
+    "metal",
+    "iokit",
+    "cfnetwork",
+    "user32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "shlwapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "psapi.dll",
+    "iphlpapi.dll",
+    "userenv.dll",
+    "dbghelp.dll",
+    "version.dll",
+    "netapi32.dll",
+    "gdi32.dll",
+    "comctl32.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
+    "api-ms-win-crt-conio-l1-1-0.dll",
+    "api-ms-win-crt-multibyte-l1-1-0.dll",
+];
+
+fn merge_dlopen_sys_allowlist(base: Vec<String>) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in base.into_iter().chain(
+        DEFAULT_SYS_ALLOWLIST
+            .iter()
+            .chain(DLOPEN_EXTRA_SYS_ALLOWLIST.iter())
+            .map(|s| (*s).to_string()),
+    ) {
+        let low = item.to_ascii_lowercase();
+        if !low.is_empty() && seen.insert(low) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+fn is_shipped_test_member(path: &str) -> bool {
+    let replaced = path.replace('\\', "/");
+    let norm = strip_dot_slash(&replaced).to_ascii_lowercase();
+    let segs: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    if segs[..segs.len() - 1]
+        .iter()
+        .any(|seg| *seg == "tests" || *seg == "test")
+    {
+        return true;
+    }
+    let base = segs[segs.len() - 1];
+    if base == "conftest.py" {
+        return true;
+    }
+    if [".py", ".c", ".cc", ".cpp", ".cxx", ".rs"]
+        .iter()
+        .any(|ext| base.ends_with(ext))
+    {
+        if base.starts_with("test_") || base.starts_with("tests_") {
+            return true;
+        }
+        let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
+        return stem.ends_with("_test") || stem.ends_with("_tests");
+    }
+    if base.ends_with(".pyc") {
+        let stem = base.split_once('.').map_or(base, |(s, _)| s);
+        return stem == "conftest"
+            || stem.starts_with("test_")
+            || stem.starts_with("tests_")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests");
+    }
+    false
+}
 
 // ---------------------------------------------------------------------------
 // 4-Level Constant-Folding Lattice
@@ -2569,6 +2692,7 @@ fn compute_pre_ir_sha(
     declared_run_exports: &[String],
     dlopen_allowlist: &[String],
     allow_top_patterns: &[String],
+    exclude_tests: bool,
 ) -> String {
     let mut m = BTreeMap::new();
     m.insert(
@@ -2588,6 +2712,9 @@ fn compute_pre_ir_sha(
         "dlopen_allowlist".to_string(),
         str_vec_to_json(dlopen_allowlist),
     );
+    if exclude_tests {
+        m.insert("exclude_tests".to_string(), JsonVal::Bool(true));
+    }
     sha256_hex(to_canonical_json(&JsonVal::Obj(m)).as_bytes())
 }
 
@@ -2612,6 +2739,7 @@ fn compute_input_sha(
     provided_libs: &[String],
     members: &[ArchiveMember],
     member_data_shas: &[String],
+    exclude_tests: bool,
 ) -> String {
     let mut mem_arr = Vec::with_capacity(members.len());
     for (m, dsha) in members.iter().zip(member_data_shas.iter()) {
@@ -2647,6 +2775,9 @@ fn compute_input_sha(
         "dlopen_allowlist".to_string(),
         str_vec_to_json(dlopen_allowlist),
     );
+    if exclude_tests {
+        root.insert("exclude_tests".to_string(), JsonVal::Bool(true));
+    }
     root.insert("members".to_string(), JsonVal::Arr(mem_arr));
     root.insert("provided_libs".to_string(), str_vec_to_json(provided_libs));
     root.insert("sys_allowlist".to_string(), str_vec_to_json(sys_allowlist));
@@ -2708,6 +2839,7 @@ fn prove_dlopen_resolved(
     allow_top_patterns: &[String],
     sys_allowlist: &[String],
     provided_libs: &[String],
+    exclude_tests: bool,
 ) -> JsonVal {
     let member_data_shas: Vec<String> = members
         .iter()
@@ -2726,6 +2858,7 @@ fn prove_dlopen_resolved(
         provided_libs,
         members,
         &member_data_shas,
+        exclude_tests,
     );
 
     // Hard Security Dominance Gate (Pass 1): path/link escapes NEVER overridable.
@@ -2844,12 +2977,17 @@ fn prove_dlopen_resolved(
 
     // Collect callsites across all 4 planes.
     let mut callsites: Vec<Callsite> = Vec::new();
+    let mut excluded_test_members: usize = 0;
     for ((m, pbin), rdirs) in members
         .iter()
         .zip(parsed_bins.iter())
         .zip(resolved_rpath_map.iter())
     {
         if m.kind != "file" {
+            continue;
+        }
+        if exclude_tests && is_shipped_test_member(&m.path) {
+            excluded_test_members += 1;
             continue;
         }
         let low = m.path.to_ascii_lowercase();
@@ -3026,11 +3164,19 @@ fn prove_dlopen_resolved(
         })
         .collect();
 
+    let members_scanned = members.len().saturating_sub(excluded_test_members) as i64;
+
     if let Some((first_m, _, first_s, first_c, _)) = unresolved.first() {
         let mut w = BTreeMap::new();
         w.insert("candidate".to_string(), JsonVal::Str(first_c.clone()));
+        if exclude_tests {
+            w.insert(
+                "excluded_test_members".to_string(),
+                JsonVal::Int(excluded_test_members as i64),
+            );
+        }
         w.insert("member".to_string(), JsonVal::Str(first_m.clone()));
-        w.insert("members_scanned".to_string(), JsonVal::Int(members.len() as i64));
+        w.insert("members_scanned".to_string(), JsonVal::Int(members_scanned));
         w.insert("resolved_count".to_string(), JsonVal::Int(resolved_count));
         w.insert("sink".to_string(), JsonVal::Str(first_s.clone()));
         w.insert("unbounded".to_string(), JsonVal::Arr(unbounded_json));
@@ -3045,8 +3191,14 @@ fn prove_dlopen_resolved(
     }
     if let Some((first_m, _, first_s)) = unbounded.first() {
         let mut w = BTreeMap::new();
+        if exclude_tests {
+            w.insert(
+                "excluded_test_members".to_string(),
+                JsonVal::Int(excluded_test_members as i64),
+            );
+        }
         w.insert("member".to_string(), JsonVal::Str(first_m.clone()));
-        w.insert("members_scanned".to_string(), JsonVal::Int(members.len() as i64));
+        w.insert("members_scanned".to_string(), JsonVal::Int(members_scanned));
         w.insert("resolved_count".to_string(), JsonVal::Int(resolved_count));
         w.insert("sink".to_string(), JsonVal::Str(first_s.clone()));
         w.insert("unbounded".to_string(), JsonVal::Arr(unbounded_json));
@@ -3060,7 +3212,13 @@ fn prove_dlopen_resolved(
         );
     }
     let mut w = BTreeMap::new();
-    w.insert("members_scanned".to_string(), JsonVal::Int(members.len() as i64));
+    if exclude_tests {
+        w.insert(
+            "excluded_test_members".to_string(),
+            JsonVal::Int(excluded_test_members as i64),
+        );
+    }
+    w.insert("members_scanned".to_string(), JsonVal::Int(members_scanned));
     w.insert("resolved_count".to_string(), JsonVal::Int(resolved_count));
     w.insert("unbounded".to_string(), JsonVal::Arr(Vec::new()));
     w.insert("unresolved".to_string(), JsonVal::Arr(Vec::new()));
@@ -3224,6 +3382,7 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
     let declared_run_exports = as_str_vec(obj, "declared_run_exports");
     let dlopen_allowlist = as_str_vec(obj, "dlopen_allowlist");
     let allow_top_patterns = as_str_vec(obj, "allow_top_patterns");
+    let exclude_tests = as_bool(obj, "exclude_tests", false);
     let max_archive_bytes = as_int(obj, "max_archive_bytes", DEFAULT_MAX_ARCHIVE_BYTES as i64)
         .clamp(1, HARD_MAX_ARCHIVE_BYTES as i64) as usize;
     let max_expansion_ratio =
@@ -3244,9 +3403,18 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
                     &declared_run_exports,
                     &dlopen_allowlist,
                     &allow_top_patterns,
+                    exclude_tests,
                 );
                 let mut w = BTreeMap::new();
                 w.insert("detail".to_string(), JsonVal::Str(detail));
+                w.insert(
+                    "hint".to_string(),
+                    JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+                );
+                w.insert(
+                    "max_archive_bytes".to_string(),
+                    JsonVal::Int(max_archive_bytes as i64),
+                );
                 return finalize_dlopen_response(
                     &artifact_sha256,
                     &in_sha,
@@ -3265,6 +3433,7 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
                     &declared_run_exports,
                     &dlopen_allowlist,
                     &allow_top_patterns,
+                    exclude_tests,
                 );
                 let mut w = BTreeMap::new();
                 w.insert("member".to_string(), JsonVal::Str(member));
@@ -3286,6 +3455,7 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
                     &declared_run_exports,
                     &dlopen_allowlist,
                     &allow_top_patterns,
+                    exclude_tests,
                 );
                 let mut w = BTreeMap::new();
                 w.insert("detail".to_string(), JsonVal::Str(detail));
@@ -3301,15 +3471,9 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
 
     let (eff_exports, sys_allow) = if loaded.is_conda {
         let (_, exps, sys_a) = derive_conda_metadata(&mut loaded, &[], &declared_run_exports, None);
-        (exps, sys_a)
+        (exps, merge_dlopen_sys_allowlist(sys_a))
     } else {
-        (
-            declared_run_exports,
-            DEFAULT_SYS_ALLOWLIST
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        )
+        (declared_run_exports, merge_dlopen_sys_allowlist(Vec::new()))
     };
 
     prove_dlopen_resolved(
@@ -3320,6 +3484,7 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
         &allow_top_patterns,
         &sys_allow,
         &[],
+        exclude_tests,
     )
 }
 
@@ -3334,26 +3499,32 @@ pub fn handle_prove_dlopen(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
     let dlopen_allowlist = as_str_vec(obj, "dlopen_allowlist");
     let allow_top_patterns = as_str_vec(obj, "allow_top_patterns");
     let provided_libs = as_str_vec(obj, "provided_libs");
+    let exclude_tests = as_bool(obj, "exclude_tests", false);
     let sys_allowlist = if obj.contains_key("sys_allowlist") {
         as_str_vec(obj, "sys_allowlist")
     } else {
-        DEFAULT_SYS_ALLOWLIST
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
+        merge_dlopen_sys_allowlist(Vec::new())
     };
 
     if as_arr(obj, "members").len() > MAX_ARCHIVE_MEMBERS {
+        let max_arc = as_int(obj, "max_archive_bytes", DEFAULT_MAX_ARCHIVE_BYTES as i64)
+            .clamp(1, HARD_MAX_ARCHIVE_BYTES as i64) as usize;
         let in_sha = compute_pre_ir_sha(
             &artifact_sha256,
             &declared_run_exports,
             &dlopen_allowlist,
             &allow_top_patterns,
+            exclude_tests,
         );
         let mut w = BTreeMap::new();
         w.insert(
             "detail".to_string(),
             JsonVal::Str("archive_expansion_limit_exceeded".to_string()),
+        );
+        w.insert("hint".to_string(), JsonVal::Str(format_bomb_hint(max_arc)));
+        w.insert(
+            "max_archive_bytes".to_string(),
+            JsonVal::Int(max_arc as i64),
         );
         return finalize_dlopen_response(
             &artifact_sha256,
@@ -3388,6 +3559,7 @@ pub fn handle_prove_dlopen(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
         &allow_top_patterns,
         &sys_allowlist,
         &provided_libs,
+        exclude_tests,
     )
 }
 
@@ -3451,5 +3623,30 @@ mod tests {
         let (esc2, dir2) = resolve_rpath_entry("bin/app", "$ORIGIN/../lib");
         assert!(!esc2);
         assert_eq!(dir2.as_deref(), Some("lib"));
+    }
+
+    #[test]
+    fn test_exclude_tests_and_os_sys_allowlist() {
+        let test_py = b"import ctypes\nctypes.CDLL('libtestonly_fixture.so.1')\n";
+        let os_py = b"import ctypes\nctypes.CDLL('libm.so')\nctypes.CDLL('libm.dylib')\nctypes.CDLL('api-ms-win-crt-math-l1-1-0.dll')\n";
+        let req_default = format!(
+            r#"{{"cmd":"prove_dlopen","members":[{{"path":"pkg/sub/tests/test_custom.py","kind":"file","data_hex":"{}"}},{{"path":"pkg/sub/core.py","kind":"file","data_hex":"{}"}}]}}"#,
+            hex_encode(test_py),
+            hex_encode(os_py)
+        );
+        let res_def = handle_prove_dlopen(&parse_obj(&req_default));
+        let JsonVal::Obj(ref md) = res_def else { panic!("obj") };
+        assert_eq!(as_str(md, "verdict"), "BLACK");
+        assert_eq!(as_str(md, "reason_code"), "BLACK_SHADOW_DEP_UNDECLARED");
+
+        let req_excl = format!(
+            r#"{{"cmd":"prove_dlopen","exclude_tests":true,"members":[{{"path":"pkg/sub/tests/test_custom.py","kind":"file","data_hex":"{}"}},{{"path":"pkg/sub/core.py","kind":"file","data_hex":"{}"}}]}}"#,
+            hex_encode(test_py),
+            hex_encode(os_py)
+        );
+        let res_excl = handle_prove_dlopen(&parse_obj(&req_excl));
+        let JsonVal::Obj(ref me) = res_excl else { panic!("obj") };
+        assert_eq!(as_str(me, "verdict"), "WHITE");
+        assert_eq!(as_str(me, "reason_code"), "WHITE_DLOPEN_CLOSED");
     }
 }

@@ -9,11 +9,16 @@ mod inflate;
 mod json;
 mod notary;
 mod payload;
+mod pip_bridge;
+mod provenance_audit;
 mod quotient;
 mod recipe;
+mod recipe_v1_parity;
 mod revdep;
 mod script;
 mod sha256;
+mod split_clobber;
+mod sysroot_floor;
 mod wave_pinch;
 mod zstd;
 
@@ -25,10 +30,15 @@ use crate::freethread::handle_prove_freethread;
 use crate::json::{as_str, json_escape, to_canonical_json, val_has_bidi_or_nul, JsonParser, JsonVal};
 use crate::notary::handle_notarize_release;
 use crate::payload::handle_prove_payload;
+use crate::pip_bridge::handle_prove_pip_bridge;
+use crate::provenance_audit::handle_prove_provenance;
 use crate::quotient::handle_bisect_builds;
 use crate::recipe::handle_prove_recipe;
+use crate::recipe_v1_parity::handle_prove_recipe_v1;
 use crate::revdep::handle_prove_revdep;
 use crate::script::handle_prove_script;
+use crate::split_clobber::handle_prove_clobber;
+use crate::sysroot_floor::handle_prove_sysroot;
 use crate::wave_pinch::handle_prove_waves;
 use crate::zstd::handle_decompress_zstd;
 
@@ -71,6 +81,11 @@ pub fn dispatch(input: &str) -> String {
         "prove_waves" => to_canonical_json(&handle_prove_waves(obj)),
         "prove_script" => to_canonical_json(&handle_prove_script(obj)),
         "bisect_builds" => to_canonical_json(&handle_bisect_builds(obj)),
+        "prove_sysroot" => to_canonical_json(&handle_prove_sysroot(obj)),
+        "prove_pip_bridge" => to_canonical_json(&handle_prove_pip_bridge(obj)),
+        "prove_recipe_v1" => to_canonical_json(&handle_prove_recipe_v1(obj)),
+        "prove_clobber" => to_canonical_json(&handle_prove_clobber(obj)),
+        "prove_provenance" => to_canonical_json(&handle_prove_provenance(obj)),
         other => format!(
             "{{\"error\":{},\"ok\":false}}",
             json_escape(&format!("unknown cmd: {other}"))

@@ -1314,7 +1314,7 @@ fn validate_ephemeral_zstd_path(raw_path: &str, expected_prefix: &str) -> Result
 
 /// JSON stdio worker handler for `"cmd": "decompress_zstd"`.
 pub fn handle_decompress_zstd(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
-    let max_out = as_int(obj, "max_output_bytes", 67_108_864)
+    let max_out = as_int(obj, "max_output_bytes", 536_870_912)
         .clamp(1, HARD_MAX_ARCHIVE_BYTES as i64) as usize;
     let max_ratio = as_int(obj, "max_ratio", 32).max(1) as usize;
     let comp_ref_raw = as_int(obj, "compressed_ref", -1);

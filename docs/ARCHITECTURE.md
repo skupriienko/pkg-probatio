@@ -4,7 +4,7 @@
 
 ## 1. Layered Module Topology
 
-The package maintains a strictly acyclic 19-module import DAG across Python and Rust:
+The package maintains a strictly acyclic 27-module import DAG across Python and Rust:
 
 ```text
   contracts.py (<= 4 MiB wire guard, BiDi/NUL pre-gate, canonical JSON, SHA-256, receipt/v2)
@@ -20,20 +20,25 @@ The package maintains a strictly acyclic 19-module import DAG across Python and 
        +------------------+---------+----------------------------+
        |                  |                                      |
        v                  v                                      v
-  Layer-3 Verification Engines (10 Python <-> Pure Safe Rust Provers):
-    1. recipe_galois.py   <-> rust/src/recipe.rs
-    2. payload_closure.py <-> rust/src/{payload,archive,zstd,inflate}.rs
-    3. build_autopsy.py   <-> rust/src/autopsy.rs
-    4. revdep_regress.py  <-> rust/src/revdep.rs
-    5. release_notary.py  <-> rust/src/notary.rs
-    6. dlopen_lattice.py  <-> rust/src/dlopen.rs
-    7. freethread_abi.py  <-> rust/src/freethread.rs
-    8. wave_pinch.py      <-> rust/src/wave_pinch.rs
-    9. script_hermetic.py <-> rust/src/script.rs
-   10. quotient_bisect.py <-> rust/src/quotient.rs
+  Layer-3 Verification Engines (15 Python <-> Pure Safe Rust Provers):
+    1. recipe_galois.py    <-> rust/src/recipe.rs
+    2. payload_closure.py  <-> rust/src/{payload,archive,zstd,inflate}.rs
+    3. build_autopsy.py    <-> rust/src/autopsy.rs
+    4. revdep_regress.py   <-> rust/src/revdep.rs
+    5. release_notary.py   <-> rust/src/notary.rs
+    6. dlopen_lattice.py   <-> rust/src/dlopen.rs
+    7. freethread_abi.py   <-> rust/src/freethread.rs
+    8. wave_pinch.py       <-> rust/src/wave_pinch.rs
+    9. script_hermetic.py  <-> rust/src/script.rs
+   10. quotient_bisect.py  <-> rust/src/quotient.rs
+   11. sysroot_floor.py    <-> rust/src/sysroot_floor.rs
+   12. pip_bridge.py       <-> rust/src/pip_bridge.rs
+   13. recipe_v1_parity.py <-> rust/src/recipe_v1_parity.rs
+   14. split_clobber.py    <-> rust/src/split_clobber.rs
+   15. provenance_audit.py <-> rust/src/provenance_audit.rs
        |
        v
-  pipeline.py (certify_lifecycle 5-stage core + 5 optional provers -> 8-stage chain + v2 receipt)
+  pipeline.py (certify_lifecycle 5-stage core + 10 optional provers -> 8-stage chain + v2 receipt)
        |
        v
   report.py (monochrome #000000/#FFFFFF ASCII, SVG, HTML5 with CSP and escaping)
@@ -41,7 +46,7 @@ The package maintains a strictly acyclic 19-module import DAG across Python and 
    +---+-----------+
    v               v
   cli.py          mcp_server.py
-  (13 subcmds)    (12 JSON-RPC 2.0 tools, <= 8,000-char wire cap)
+  (18 subcmds)    (17 JSON-RPC 2.0 tools, <= 8,000-char wire cap)
 ```
 
 ### 1.1 Persistent `--worker-loop` IPC (`rust/src/main.rs` + `rust_bridge.py`)
@@ -51,7 +56,7 @@ To eliminate per-invocation process spawn latency on batch workloads while keepi
 - **Daemon Mode (`pkg-probatio-worker --worker-loop`)**: Reads newline-delimited canonical JSON lines from `BufReader<Stdin>`, enforces `MAX_STDIN_BYTES` (`4,194,304` bytes) per request line, validates BiDi/NUL safety, returns structured JSON error objects without crashing the loop, and flushes one canonical JSON line per response. Default no-arg single-shot stdio execution remains intact.
 - **Thread-Safe Client (`rust_bridge.py`)**: Guards a persistent `subprocess.Popen([worker, "--worker-loop"], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, close_fds=True, env=STERILE_ENV)` behind `threading.Lock`. Reads use non-blocking `selectors.DefaultSelector` timeout enforcement with a `16 MiB` stdout cap, kill and respawn automatically on timeout/EOF/framing desync, auto-restart whenever `(path, st_mtime_ns, st_size)` changes, and register `close_persistent_worker()` via `atexit`.
 
-## 2. Formal Invariants Across the Ten Verification Engines
+## 2. Formal Invariants Across the Fifteen Verification Engines
 
 ### 2.1 Engine 1: Conda Adapter, 4-Stratum Galois Closure, and QuickXplain `MUS*` (`conda_adapter` + `recipe_galois`)
 
@@ -108,7 +113,7 @@ Statically closes dynamic library loading across four artifact planes using a 4-
 3. **Compiled Binaries (ELF/Mach-O/PE)**: Inspects binaries importing `dlopen`/`dlmopen`/`_dlopen`/`LoadLibrary*`, extracting `DT_RPATH`/`DT_RUNPATH`/`LC_RPATH` and `.rodata`/`__cstring`/`.rdata` shared-library string literals (emitting `Top` if imported with zero static candidates).
 4. **`.pyc` Payloads**: Scans extracted inner zlib streams combining loader calls with shared-library literals.
 
-- **Hard Security Dominance Gate**: External `arena_path`, non-regular files, BiDi/NUL, archive bombs, link escapes, malformed binary headers, and `$ORIGIN`/`${ORIGIN}`/`@loader_path`/`@executable_path` RPATH entries escaping the archive root (`BLACK_RPATH_ESCAPE`) always fail closed and cannot be bypassed by `dlopen_allowlist` or `allow_top_patterns`. Unresolved concrete candidates return `BLACK_SHADOW_DEP_UNDECLARED`, unallowlisted `Top` returns `BLACK_UNBOUNDED_DYNAMIC_LOAD`, else `WHITE_DLOPEN_CLOSED`.
+- **Hard Security Dominance Gate**: External `arena_path`, non-regular files, BiDi/NUL, archive bombs, link escapes, malformed binary headers, and `$ORIGIN`/`${ORIGIN}`/`@loader_path`/`@executable_path` RPATH entries escaping the archive root (`BLACK_RPATH_ESCAPE`) always fail closed and cannot be bypassed by `dlopen_allowlist`, `allow_top_patterns`, or `exclude_tests` (`--exclude-tests`, which skips callsite extraction on shipped test files while keeping all security gates active). Unresolved concrete candidates return `BLACK_SHADOW_DEP_UNDECLARED`, unallowlisted `Top` returns `BLACK_UNBOUNDED_DYNAMIC_LOAD`, else `WHITE_DLOPEN_CLOSED`.
 
 ### 2.7 Engine 7: Python Free-Threaded ABI & Lock-Order Safety (`freethread_abi` / `rust/src/freethread.rs`)
 
@@ -149,8 +154,28 @@ Compares two builds (`left` and `right`, preserving untouched `raw_sha256_left` 
 
 Balanced binary SHA-256 Merkle trees at `Q1..Q3` run top-down `O(log2 N)` bisection (`bisection_steps <= ceil(log2(max(N, 1))) + 1`) to isolate `(equivalent_at_stratum, divergence_stratum, cause_class, member_path, section_name, first_divergent_offset, bisection_steps)` and evaluate `policy` (`strict_q0`, `allow_q1`, `allow_q2`, `semantic_q3`) into `WHITE_REPRODUCIBLE_AT_Q0..Q3` or `BLACK_REPRODUCIBILITY_DIVERGENCE`.
 
+### 2.11 Engine 11: Binary Sysroot Floor & Stack Safety (`sysroot_floor` / `rust/src/sysroot_floor.rs`)
+
+`prove_sysroot` inspects ELF (`GLIBC_*` / `CXXABI_*` versioned symbols, `PT_GNU_STACK` flags, ELF `e_machine`), Mach-O (`LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX` SDK floors, CPU type), and CUDA fatbin/PTX SM architecture tags against `declared_glibc`, `declared_osx`, `declared_cuda`, `declared_cxxabi`, and `target_subdir` (`BLACK_GLIBC_FLOOR_EXCEEDED`, `BLACK_OSX_SDK_FLOOR_EXCEEDED`, `BLACK_CUDA_ARCH_FLOOR_MISMATCH`, `BLACK_CXXABI_FLOOR_EXCEEDED`, `BLACK_EXECUTABLE_STACK`, `BLACK_SUBDIR_ARCH_MISMATCH`).
+
+### 2.12 Engine 12: Conda-Pip Metadata Bridge (`pip_bridge` / `rust/src/pip_bridge.rs`)
+
+`prove_pip_bridge` bridges Conda `info/index.json` metadata and `.dist-info/` wheel metadata inside an archive: verifying `METADATA`/`WHEEL` presence (`BLACK_ORPHAN_DIST_INFO`), `.dist-info/RECORD` SHA-256 digests (`BLACK_RECORD_DIGEST_MISMATCH`), `entry_points.txt` module/object targets (`BLACK_BROKEN_ENTRY_POINT`), `Requires-Dist` against Conda `depends` with optional `name_aliases` (`BLACK_PIP_CONDA_DEP_MISMATCH`), `noarch` wheel tags (`BLACK_NOARCH_WHEEL_TAG`), and CFEP-25 `python_min` alignment (`BLACK_CFEP25_PYTHON_MIN_MISMATCH`).
+
+### 2.13 Engine 13: CEP-13 `recipe.yaml` (v1) & CFEP-25 Parity (`recipe_v1_parity` / `rust/src/recipe_v1_parity.rs`)
+
+`prove_recipe_v1` parses CEP-13 `recipe.yaml` (`schema_version: 1`, `context`, `${{ ... }}` expressions, `if/then/else` branches), enforces schema and context totality (`BLACK_RECIPE_V1_SCHEMA_INVALID`, `BLACK_RECIPE_V1_UNDEFINED_CONTEXT`), checks CFEP-25 `python_min` compliance (`BLACK_RECIPE_V1_CFEP25_VIOLATION`), runs Galois SAT closure across `platforms` (`BLACK_RECIPE_V1_UNSAT_CONSTRAINTS`), and optionally proves v0 `meta.yaml` <-> v1 parity (`BLACK_RECIPE_V1_MIGRATION_DRIFT`).
+
+### 2.14 Engine 14: Split-Output Clobber & Symlink Closure (`split_clobber` / `rust/src/split_clobber.rs`)
+
+`prove_clobber` audits multi-output archive sets for exact path collisions (`BLACK_PATH_CLOBBER`), case-folded collisions on case-insensitive filesystems (`BLACK_CASE_FOLD_CLOBBER`), orphan `prefix_files` not covered by any output (`BLACK_ORPHAN_PREFIX_FILES`), and dangling split-output symlinks (`BLACK_DANGLING_SPLIT_SYMLINK`) while honoring `ignore_globs`.
+
+### 2.15 Engine 15: Zero-Fuzz Patch & License Provenance (`provenance_audit` / `rust/src/provenance_audit.rs`)
+
+`prove_provenance` enforces archive safety (`BLACK_UNSAFE_MEMBER_PATH`, `BLACK_ESCAPING_LINK`), zero-fuzz unified diff patch anchoring against `source_files` and `disk_patch_names` (`BLACK_PATCH_FUZZ_OR_DRIFT`, `BLACK_PATCH_PATH_TRAVERSAL`, `BLACK_UNREFERENCED_PATCH`), license completeness and reciprocity (`BLACK_LICENSE_INCOMPLETE`, `BLACK_LICENSE_RECIPROCITY_CONFLICT`), and static-bundle attribution (`BLACK_UNATTRIBUTED_STATIC_BUNDLE`).
+
 ## 3. Wire Boundaries, Input-Bound Receipts (`probatio-receipt/v2`), and Determinism
 
-- **4 MiB JSON Wire Fuse + Direct Rust File Streaming**: The persistent Rust worker stdio boundary and MCP server cap JSON envelopes at `4,194,304` bytes. Archive and log provers (`prove_payload`, `prove_dlopen`, `prove_freethread`, `bisect_builds`, `autopsy_build`) pass file paths directly to Rust (`archive_path` / `log_path`), while legacy `.tar.bz2`/`.tar.xz` and raw byte streams use atomic `0600` ephemeral files (`probatio_arena_*` / `probatio_qarc_*`, up to 1 GiB configurable).
-- **8,000-Character MCP Ceiling**: `mcp_server._compact_wire_payload` compacts oversized tool responses across all 12 tools below `8,000` characters while retaining `schema_version`, `input_sha256`, `verdict`, `reason_code`, `receipt_sha256`, and engine-specific summary keys.
-- **Input-Bound `probatio-receipt/v2`**: All 10 engines and `certify_lifecycle` embed `"schema_version": "probatio-receipt/v2"` and `"input_sha256"` (plus `"artifact_sha256"` on archive/notary checks) before hashing `receipt_sha256`. Default 5-stage `certify_lifecycle` bundles preserve bit-for-bit identical digests while optional `dlopen`, `freethread`, `waves`, `script`, and `bisect` stages fold cleanly into extended lifecycle proofs.
+- **4 MiB JSON Wire Fuse + Direct Rust File Streaming**: The persistent Rust worker stdio boundary and MCP server cap JSON envelopes at `4,194,304` bytes. Archive and log provers (`prove_payload`, `prove_dlopen`, `prove_freethread`, `bisect_builds`, `prove_sysroot`, `prove_pip_bridge`, `prove_clobber`, `prove_provenance`, `autopsy_build`) pass file paths directly to Rust (`archive_path` / `log_path`), while legacy `.tar.bz2`/`.tar.xz` and raw byte streams use atomic `0600` ephemeral files (`probatio_arena_*` / `probatio_qarc_*`, up to 1 GiB configurable).
+- **8,000-Character MCP Ceiling**: `mcp_server._compact_wire_payload` compacts oversized tool responses across all 17 tools below `8,000` characters while retaining `schema_version`, `input_sha256`, `verdict`, `reason_code`, `receipt_sha256`, and engine-specific summary keys.
+- **Input-Bound `probatio-receipt/v2`**: All 15 engines and `certify_lifecycle` embed `"schema_version": "probatio-receipt/v2"` and `"input_sha256"` (plus `"artifact_sha256"` on archive/notary checks) before hashing `receipt_sha256`. Default 5-stage `certify_lifecycle` bundles preserve bit-for-bit identical digests while optional `dlopen`, `freethread`, `waves`, `script`, `bisect`, `sysroot`, `pip_bridge`, `recipe_v1`, `clobber`, and `provenance` stages fold cleanly into extended lifecycle proofs.

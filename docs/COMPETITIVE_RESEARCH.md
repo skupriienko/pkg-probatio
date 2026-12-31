@@ -1,6 +1,6 @@
 # Competitive Research and Threat Coverage
 
-Package ecosystems split verification across disconnected linters, single-OS binary repair scripts, ad-hoc shell checks, and post-hoc vulnerability scanners. `pkg-probatio` unifies 10 static verification engines across recipes, build scripts, multi-recipe build waves, native `.conda`/binary archive closure, dynamic-loader RPATH lattices, free-threaded Python ABI safety, multi-grammar build-log DAGs, dual-build quotient bisection, sterile revdep bisimulation, and anti-XZ notarization in one zero-dependency engine with input-bound `probatio-receipt/v2` receipts.
+Package ecosystems split verification across disconnected linters, single-OS binary repair scripts, ad-hoc shell checks, and post-hoc vulnerability scanners. `pkg-probatio` unifies 15 static verification engines across recipes (v0 `meta.yaml` and CEP-13 `recipe.yaml` v1), build scripts, multi-recipe build waves, native `.conda`/binary archive closure, sysroot/CUDA/stack floors, Conda-Pip `RECORD` bridges, split-output clobber checks, zero-fuzz patch/license provenance, dynamic-loader RPATH lattices, free-threaded Python ABI safety, multi-grammar build-log DAGs, dual-build quotient bisection, sterile revdep bisimulation, and anti-XZ notarization in one zero-dependency engine with input-bound `probatio-receipt/v2` receipts.
 
 ## 1. Landscape Comparison Matrix
 
@@ -64,6 +64,16 @@ The March 2024 XZ Utils attack (`CVE-2024-3094`) exploited drift between clean G
 | Dual-build reproducibility divergence or 1-byte `.text`/bytecode tamper | `BLACK_REPRODUCIBILITY_DIVERGENCE` | Idempotent `Q0..Q3` quotient projection + `O(log2 N)` SHA-256 Merkle bisection |
 | Editable `.pth` hook, `./src` shadow import, or ELF `st_size`/`VERDEF` drift | `BLACK_SHADOW_IMPORT` / `BLACK_REVDEP_CONTRACT_BREAK` | `os.path.realpath` disjointness + 5-plane SemVer bisimulator |
 | Modified `.m4`/binary in tarball, NFC/case collision, or self-approval | `BLACK_XZ_TARBALL_PARITY_DIVERGENCE` / `BLACK_ARCHIVE_PATH_COLLISION` / `BLACK_SELF_APPROVAL_PROBATIO_SEMIPLENA` | Default-deny codegen grammar, pre-Merkle collision scan, two-principal HMAC-SHA256 quorum |
+
+### 3.2 Sysroot, Pip Bridge, Recipe v1, Clobber, and Provenance Coverage
+
+| Failure Vector | Verdict Code | Enforcement Mechanism |
+| :--- | :--- | :--- |
+| Exceeded glibc/OSX/CUDA/CXXABI floor, wrong arch, or exec stack | `BLACK_GLIBC_FLOOR_EXCEEDED` / `BLACK_EXECUTABLE_STACK` / `BLACK_SUBDIR_ARCH_MISMATCH` | ELF/Mach-O/CUDA header & `PT_GNU_STACK` floor gate (`prove_sysroot`) |
+| Tampered `.dist-info/RECORD`, broken entry point, or CFEP-25 drift | `BLACK_RECORD_DIGEST_MISMATCH` / `BLACK_BROKEN_ENTRY_POINT` / `BLACK_CFEP25_PYTHON_MIN_MISMATCH` | SHA-256 `RECORD`, `entry_points.txt`, and `Requires-Dist` bridge (`prove_pip_bridge`) |
+| Invalid CEP-13 `recipe.yaml`, CFEP-25 violation, or v0<->v1 drift | `BLACK_RECIPE_V1_CFEP25_VIOLATION` / `BLACK_RECIPE_V1_MIGRATION_DRIFT` | CEP-13 parser, Galois SAT, and v0<->v1 parity prover (`prove_recipe_v1`) |
+| Split-output path/case-fold clobber, orphan prefix, or dangling link | `BLACK_PATH_CLOBBER` / `BLACK_CASE_FOLD_CLOBBER` / `BLACK_DANGLING_SPLIT_SYMLINK` | Multi-archive partition disjointness & symlink closure (`prove_clobber`) |
+| Patch fuzz/traversal or incomplete/conflicting license attribution | `BLACK_PATCH_FUZZ_OR_DRIFT` / `BLACK_LICENSE_INCOMPLETE` / `BLACK_UNATTRIBUTED_STATIC_BUNDLE` | Zero-fuzz unified diff anchor & license reciprocity audit (`prove_provenance`) |
 
 ## 4. References
 

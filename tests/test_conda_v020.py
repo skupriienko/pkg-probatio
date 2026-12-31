@@ -1778,13 +1778,13 @@ requirements:
 
 
 def test_mcp_server_v020_tools_and_8k_compaction_preserves_v2_fields(tmp_path: Path) -> None:
-    """12-tool MCP server stays v0.2.0 and compacts huge solver responses within <= 8,000 chars."""
+    """17-tool MCP server is v0.3.0 and compacts huge solver responses within <= 8,000 chars."""
     init_resp = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-    assert init_resp["result"]["serverInfo"]["version"] == "0.2.0"
+    assert init_resp["result"]["serverInfo"]["version"] == "0.3.0"
 
     list_resp = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
-    assert len(tool_names) == 12
+    assert len(tool_names) == 17
     assert {
         "pkg_probatio_prove_dlopen",
         "pkg_probatio_prove_freethread",

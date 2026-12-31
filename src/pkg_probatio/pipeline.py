@@ -9,6 +9,7 @@ from pkg_probatio.build_autopsy import autopsy_build
 from pkg_probatio.contracts import (
     MAX_ARCHIVE_BYTES,
     MAX_EXPANSION_RATIO,
+    MAX_LOG_BYTES,
     MAX_STDIN_BYTES,
     RECEIPT_SCHEMA_VERSION,
     canonical_json,
@@ -20,8 +21,11 @@ from pkg_probatio.contracts import (
 from pkg_probatio.dlopen_lattice import prove_dlopen
 from pkg_probatio.freethread_abi import prove_freethread
 from pkg_probatio.payload_closure import prove_payload
+from pkg_probatio.pip_bridge import prove_pip_bridge
+from pkg_probatio.provenance_audit import prove_provenance
 from pkg_probatio.quotient_bisect import bisect_builds
 from pkg_probatio.recipe_galois import prove_recipe
+from pkg_probatio.recipe_v1_parity import prove_recipe_v1
 from pkg_probatio.release_notary import (
     build_stage_chain,
     key_fingerprint,
@@ -30,6 +34,8 @@ from pkg_probatio.release_notary import (
 )
 from pkg_probatio.revdep_regress import prove_revdep
 from pkg_probatio.script_hermetic import prove_script
+from pkg_probatio.split_clobber import prove_clobber
+from pkg_probatio.sysroot_floor import prove_sysroot
 from pkg_probatio.wave_pinch import prove_waves
 
 
@@ -149,7 +155,7 @@ def _run_autopsy_stage(bundle: dict[str, Any], *, use_rust: bool) -> dict[str, A
         return autopsy_build({}, use_rust=use_rust)
     cfg = dict(raw)
     raw_max = cfg.get("max_log_bytes")
-    max_log_bytes = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    max_log_bytes = int(raw_max) if raw_max is not None else MAX_LOG_BYTES
     raw_events = cfg.get("events")
     events = list(raw_events) if isinstance(raw_events, list) else None
     build_succeeded = bool(cfg.get("build_succeeded", False))
@@ -199,6 +205,7 @@ def _run_dlopen_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
     allowlist = [str(x) for x in raw_allow] if isinstance(raw_allow, list) else None
     raw_top = cfg.get("allow_top_patterns")
     top_pats = [str(x) for x in raw_top] if isinstance(raw_top, list) else None
+    exclude_tests = bool(cfg.get("exclude_tests", False))
     raw_max = cfg.get("max_archive_bytes")
     max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
     raw_rat = cfg.get("max_expansion_ratio")
@@ -208,6 +215,7 @@ def _run_dlopen_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
         declared_run_exports=exports,
         dlopen_allowlist=allowlist,
         allow_top_patterns=top_pats,
+        exclude_tests=exclude_tests,
         max_archive_bytes=max_arc,
         max_expansion_ratio=max_rat,
         use_rust=use_rust,
@@ -325,6 +333,117 @@ def _run_bisect_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
     )
 
 
+def _run_sysroot_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
+    if isinstance(raw, Path | str | bytes):
+        return prove_sysroot(raw, use_rust=use_rust)
+    if not isinstance(raw, dict):
+        return prove_sysroot({}, use_rust=use_rust)
+    cfg = dict(raw)
+    raw_max = cfg.get("max_archive_bytes")
+    max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    raw_rat = cfg.get("max_expansion_ratio")
+    max_rat = int(raw_rat) if raw_rat is not None else MAX_EXPANSION_RATIO
+    return prove_sysroot(
+        cfg,
+        declared_glibc=str(cfg.get("declared_glibc") or ""),
+        declared_osx=str(cfg.get("declared_osx") or ""),
+        declared_cuda=str(cfg.get("declared_cuda") or ""),
+        declared_cxxabi=str(cfg.get("declared_cxxabi") or ""),
+        target_subdir=str(cfg.get("target_subdir") or ""),
+        allow_executable_stack=bool(cfg.get("allow_executable_stack", False)),
+        max_archive_bytes=max_arc,
+        max_expansion_ratio=max_rat,
+        use_rust=use_rust,
+    )
+
+
+def _run_pip_bridge_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
+    if isinstance(raw, Path | str | bytes):
+        return prove_pip_bridge(raw, use_rust=use_rust)
+    if not isinstance(raw, dict):
+        return prove_pip_bridge({}, use_rust=use_rust)
+    cfg = dict(raw)
+    raw_aliases = cfg.get("name_aliases")
+    aliases = (
+        {str(k): str(v) for k, v in raw_aliases.items()}
+        if isinstance(raw_aliases, dict)
+        else None
+    )
+    raw_max = cfg.get("max_archive_bytes")
+    max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    raw_rat = cfg.get("max_expansion_ratio")
+    max_rat = int(raw_rat) if raw_rat is not None else MAX_EXPANSION_RATIO
+    return prove_pip_bridge(
+        cfg,
+        name_aliases=aliases,
+        python_min=str(cfg.get("python_min") or ""),
+        strict_record=bool(cfg.get("strict_record", True)),
+        max_archive_bytes=max_arc,
+        max_expansion_ratio=max_rat,
+        use_rust=use_rust,
+    )
+
+
+def _run_recipe_v1_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
+    if isinstance(raw, Path | str):
+        return prove_recipe_v1(raw, use_rust=use_rust)
+    if not isinstance(raw, dict):
+        return prove_recipe_v1({}, use_rust=use_rust)
+    cfg = dict(raw)
+    raw_plats = cfg.get("platforms")
+    plats = [str(p) for p in raw_plats] if isinstance(raw_plats, list) else None
+    raw_ctx = cfg.get("context_overrides")
+    ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else None
+    return prove_recipe_v1(
+        cfg,
+        legacy_meta_yaml=cfg.get("legacy_meta_yaml"),
+        platforms=plats,
+        context_overrides=ctx,
+        enforce_cfep25=bool(cfg.get("enforce_cfep25", True)),
+        use_rust=use_rust,
+    )
+
+
+def _run_clobber_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
+    if isinstance(raw, list | tuple):
+        return prove_clobber(list(raw), use_rust=use_rust)
+    if not isinstance(raw, dict):
+        return prove_clobber({}, use_rust=use_rust)
+    cfg = dict(raw)
+    raw_max = cfg.get("max_archive_bytes")
+    max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    raw_rat = cfg.get("max_expansion_ratio")
+    max_rat = int(raw_rat) if raw_rat is not None else MAX_EXPANSION_RATIO
+    return prove_clobber(
+        cfg,
+        check_case_collisions=bool(cfg.get("check_case_collisions", True)),
+        check_symlinks=bool(cfg.get("check_symlinks", True)),
+        max_archive_bytes=max_arc,
+        max_expansion_ratio=max_rat,
+        use_rust=use_rust,
+    )
+
+
+def _run_provenance_stage(raw: Any, *, use_rust: bool) -> dict[str, Any]:
+    if isinstance(raw, Path | str | bytes):
+        return prove_provenance(raw, use_rust=use_rust)
+    if not isinstance(raw, dict):
+        return prove_provenance({}, use_rust=use_rust)
+    cfg = dict(raw)
+    raw_max = cfg.get("max_archive_bytes")
+    max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    raw_rat = cfg.get("max_expansion_ratio")
+    max_rat = int(raw_rat) if raw_rat is not None else MAX_EXPANSION_RATIO
+    return prove_provenance(
+        cfg,
+        declared_license=str(cfg.get("declared_license") or ""),
+        require_thirdparty_on_static=bool(cfg.get("require_thirdparty_on_static", True)),
+        max_archive_bytes=max_arc,
+        max_expansion_ratio=max_rat,
+        use_rust=use_rust,
+    )
+
+
 def _resolve_pkg_coords(
     bundle: dict[str, Any],
     recipe_cfg: dict[str, Any],
@@ -386,6 +505,18 @@ def certify_lifecycle(
         stages["script_hermetic"] = _run_script_stage(bundle["script"], use_rust=use_rust)
     if bundle.get("bisect") is not None:
         stages["quotient_bisect"] = _run_bisect_stage(bundle["bisect"], use_rust=use_rust)
+    if bundle.get("sysroot") is not None:
+        stages["sysroot_floor"] = _run_sysroot_stage(bundle["sysroot"], use_rust=use_rust)
+    if bundle.get("pip_bridge") is not None:
+        stages["pip_bridge"] = _run_pip_bridge_stage(bundle["pip_bridge"], use_rust=use_rust)
+    if bundle.get("recipe_v1") is not None:
+        stages["recipe_v1_parity"] = _run_recipe_v1_stage(bundle["recipe_v1"], use_rust=use_rust)
+    if bundle.get("clobber") is not None:
+        stages["split_clobber"] = _run_clobber_stage(bundle["clobber"], use_rust=use_rust)
+    if bundle.get("provenance") is not None:
+        stages["provenance_audit"] = _run_provenance_stage(
+            bundle["provenance"], use_rust=use_rust
+        )
     normalized_inputs = {
         "cmd": "certify_lifecycle",
         "pkg_name": pkg_name,

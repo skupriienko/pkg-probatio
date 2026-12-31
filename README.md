@@ -7,9 +7,9 @@
 
 ## About
 
-`pkg-probatio` verifies polyglot and Conda package builds across **10 static verification engines** implemented in zero-dependency Python 3.10-3.14 and Pure Safe Rust (`#![forbid(unsafe_code)]`, zero external crates, zero `.unwrap()`/`.expect()` in production code). Every engine emits bit-for-bit identical deterministic `WHITE` pass or `BLACK` fail-closed verdicts with minimal counterexample witnesses and input-bound `probatio-receipt/v2` SHA-256 receipts (`schema_version`, `input_sha256`, `receipt_sha256`).
+`pkg-probatio` verifies polyglot and Conda package builds across **15 static verification engines** implemented in zero-dependency Python 3.10-3.14 and Pure Safe Rust (`#![forbid(unsafe_code)]`, zero external crates, zero `.unwrap()`/`.expect()` in production code). Every engine emits bit-for-bit identical deterministic `WHITE` pass or `BLACK` fail-closed verdicts with minimal counterexample witnesses and input-bound `probatio-receipt/v2` SHA-256 receipts (`schema_version`, `input_sha256`, `receipt_sha256`).
 
-### Ten Verification Engines
+### Fifteen Verification Engines
 
 1. **Recipe Algebra & Conda Adapter** (`pkg_probatio.conda_adapter`, `pkg_probatio.recipe_galois`): Renders Conda `meta.yaml` and `conda_build_config.yaml` (`zip_keys`, `compiler()`, `stdlib()`, `pin_subpackage`, `pin_compatible`, `pin_run_as_build`, `run_constrained`, multi-output, plus optional offline `--conda-build-api`) without `eval`, then proves 4-stratum (`BUILD`, `HOST`, `RUN`, `RUN_CONSTRAINED`) Galois interval closure, `HOST <-> RUN` overlap, `noarch` purity, optional `solver_facts`, and QuickXplain `MUS*` across 16 grammars.
 2. **Archive Relocation, Binary Closure & Normal Form** (`pkg_probatio.zstd_codec`, `pkg_probatio.payload_closure`): Decompresses RFC 8878 Zstandard and RFC 1951/1950/1952 DEFLATE/Zlib/Gzip streams natively with zero dependencies, audits `.conda` v2, `.tar.zst`, `.tar.bz2`, `.whl`, `.tar.gz`, and `.deb` archives up to 1 GiB directly in Rust, derives Conda `info/` metadata, closes ELF `DT_SONAME` / Mach-O `LC_ID_DYLIB` / symlinks, supports `"conda"` and `"strict"` normal-form profiles, and verifies `cp3XX`/`cp3XXt` variant layouts.
@@ -21,6 +21,11 @@
 8. **Multi-Recipe Build-Wave & `run_exports` Fixed-Point Pinch** (`pkg_probatio.wave_pinch`): Stratifies buildouts (up to 1,024 recipes) into sorted Kahn parallel waves, breaks bootstrap cycles with `bootstrap_seeds`, propagates transitive `strong`/`weak`/`noarch` `run_exports` to fixed point with QuickXplain `MUS*`, and verifies paired `cp3XX` -> `cp3XXt` wave coverage.
 9. **Build-Script Hermeticity** (`pkg_probatio.script_hermetic`): Zero-regex `O(N)` analyzer across POSIX `build.sh`, Windows `bld.bat`, and inline `meta.yaml` scripts checking CWE-78/secret hygiene, offline network hermeticity, buffered runner / pipe deadlocks, `$BUILD_PREFIX` quarantine, and fail-closed exit discipline.
 10. **4-Stratum Quotient-Normal-Form Dual-Build Bisector** (`pkg_probatio.quotient_bisect`): Projects dual builds through an idempotent `Q0..Q3` quotient tower (`project_quotient_stratum`) and runs `O(log2 N)` SHA-256 Merkle bisection (`bisect_builds`) with 0% semantic tamper leakage on `.text`/`.rodata`/`.data`/`.pyc` bytecode mutations.
+11. **Binary Sysroot Floor & Stack Safety** (`pkg_probatio.sysroot_floor`): Verifies ELF glibc/CXXABI symbol floors, Mach-O `LC_BUILD_VERSION` macOS SDK floors, CUDA SM arch alignment, `target_subdir` architecture matching, and non-executable `PT_GNU_STACK` (`prove_sysroot`).
+12. **Conda-Pip Metadata Bridge** (`pkg_probatio.pip_bridge`): Audits `.dist-info/RECORD` SHA-256 digests, `METADATA`/`WHEEL` presence, console/GUI `entry_points.txt` closure, `Requires-Dist` vs Conda `depends`, and CFEP-25 `python_min` alignment (`prove_pip_bridge`).
+13. **CEP-13 `recipe.yaml` (v1) & CFEP-25 Parity** (`pkg_probatio.recipe_v1_parity`): Parses CEP-13 `recipe.yaml` (`context`, `${{ ... }}` expressions, `if/then/else`), enforces CFEP-25 `python_min` hygiene, runs Galois SAT closure, and proves v0 `meta.yaml` <-> v1 parity (`prove_recipe_v1`).
+14. **Split-Output Clobber & Symlink Closure** (`pkg_probatio.split_clobber`): Proves multi-output package partition disjointness, case-fold collision freedom, prefix-file coverage, and symlink target closure (`prove_clobber`).
+15. **Zero-Fuzz Patch & License Provenance** (`pkg_probatio.provenance_audit`): Enforces archive safety, zero-fuzz unified diff patch anchoring, license file completeness and reciprocity, and static-bundle attribution (`prove_provenance`).
 
 - **Topics**: `build-systems`, `ci-cd`, `conda`, `cross-compilation`, `deterministic`, `formal-verification`, `freethreading`, `mcp`, `model-context-protocol`, `package-management`, `polyglot`, `python`, `reproducible-builds`, `rust`, `software-supply-chain`, `zero-dependency`.
 
@@ -74,11 +79,16 @@ from pkg_probatio import (
     expand_conda_variants,
     invariant_contract,
     load_conda_build_config,
+    prove_clobber,
     prove_dlopen,
     prove_freethread,
     prove_payload,
+    prove_pip_bridge,
+    prove_provenance,
     prove_recipe,
+    prove_recipe_v1,
     prove_script,
+    prove_sysroot,
     prove_waves,
     rule_contract,
 )
@@ -108,7 +118,7 @@ ft_verdict = prove_freethread(artifact, target_abi="cp314t")
 assert payload_verdict["schema_version"] == RECEIPT_SCHEMA_VERSION
 ```
 
-### Command-Line Interface (`pkg-probatio`, 13 Subcommands)
+### Command-Line Interface (`pkg-probatio`, 18 Subcommands)
 
 ```bash
 # 1. Render Conda meta.yaml + conda_build_config.yaml to normalized JSON IR
@@ -132,7 +142,7 @@ pkg-probatio autopsy-build build_err.log --max-log-bytes 67108864 --matrix ci_ma
 pkg-probatio prove-payload dist/demo-1.0.0-py314t_0.conda --profile conda --verify-variant --max-archive-bytes 134217728 --prefix /opt/bld/work --source-date-epoch 1735689600 --json
 
 # 7. Prove dynamic-loader (dlopen/ctypes/LoadLibrary) and RPATH-lattice closure
-pkg-probatio prove-dlopen dist/demo-1.0.0-py314t_0.conda --json
+pkg-probatio prove-dlopen dist/demo-1.0.0-py314t_0.conda --exclude-tests --json
 
 # 8. Prove Python free-threaded (cp313t/cp314t/cp315t) ABI and lock-order safety
 pkg-probatio prove-freethread dist/demo-1.0.0-py314t_0.conda --target-abi cp314t --json
@@ -149,13 +159,28 @@ pkg-probatio notarize-release release_manifest.json --json
 # 12. Run unified lifecycle certification (5 core + optional extended stages) and render SVG
 pkg-probatio certify-lifecycle lifecycle_bundle.json --format svg
 
-# 13. Check Python runtime and Pure Safe Rust worker health
+# 13. Prove binary sysroot floors, target subdir arch alignment, and stack safety
+pkg-probatio prove-sysroot dist/demo-1.0.0-py314t_0.conda --declared-glibc 2.17 --target-subdir linux-64 --json
+
+# 14. Prove Conda-Pip metadata bridge, RECORD integrity, and CFEP-25 purity
+pkg-probatio prove-pip-bridge dist/demo-1.0.0-py314t_0.conda --python-min 3.10 --json
+
+# 15. Prove CEP-13 recipe.yaml (v1) CFEP-25, Galois SAT, and v0<->v1 parity
+pkg-probatio prove-recipe-v1 recipe/recipe.yaml --legacy-meta-yaml recipe/meta.yaml --platform linux-64 --json
+
+# 16. Prove split-output package partition disjointness and symlink closure
+pkg-probatio prove-clobber dist/libdemo-1.0.0.conda dist/demo-dev-1.0.0.conda --json
+
+# 17. Prove archive safety, zero-fuzz patch anchoring, and license attribution
+pkg-probatio prove-provenance dist/demo-1.0.0-py314t_0.conda --declared-license Apache-2.0 --json
+
+# 18. Check Python runtime and Pure Safe Rust worker health
 pkg-probatio doctor --json
 ```
 
-### Stdio MCP Server (`pkg-probatio-mcp`, 12 Tools)
+### Stdio MCP Server (`pkg-probatio-mcp`, 17 Tools)
 
-Run the built-in self-test across all 12 JSON-RPC 2.0 Model Context Protocol tools:
+Run the built-in self-test across all 17 JSON-RPC 2.0 Model Context Protocol tools:
 
 ```bash
 pkg-probatio-mcp --self-test
@@ -175,6 +200,11 @@ The MCP server enforces JSON-RPC `2.0`, a 4 MiB stdin cap, pre-parse BiDi/NUL re
 10. `pkg_probatio_prove_waves`
 11. `pkg_probatio_prove_script`
 12. `pkg_probatio_bisect_builds`
+13. `pkg_probatio_prove_sysroot`
+14. `pkg_probatio_prove_pip_bridge`
+15. `pkg_probatio_prove_recipe_v1`
+16. `pkg_probatio_prove_clobber`
+17. `pkg_probatio_prove_provenance`
 
 ## Supported Ecosystems and Formats
 
@@ -195,20 +225,37 @@ Self-contained zero-dependency Python 3.10-3.14 examples live under [`examples/`
 
 ## Performance Benchmarks
 
-Measured on `Linux x86_64`, `Python 3.14.10`, `rustc 1.101.0`, and `conda-build 26.11.0` with the hardened thin-LTO Pure Safe Rust worker (`6218c0d254f0940d...`, `#![forbid(unsafe_code)]`, 0 external crates, persistent `--worker-loop` IPC). Every workload asserts **100% bit-for-bit output and `probatio-receipt/v2` SHA-256 parity** between Rust and `--no-rust`:
+Measured on `Linux x86_64`, `Python 3.14.10`, `rustc 1.101.0`, and `conda-build 26.11.0` (`--quick` mode, `pkg-probatio 0.3.0`, worker `391f23502d85a2ea`, `#![forbid(unsafe_code)]`, 0 external crates). All 16 workloads covering all 15 static provers assert **100% bit-for-bit output and `probatio-receipt/v2` `receipt_sha256` parity** between Rust and `--no-rust`:
 
-| Workload | Pure Safe Rust (Median) | Baseline (Median) | Speedup | Throughput |
+#### Core Archive, Log, and Recipe Workloads
+
+| Workload | Rust Median | Baseline Median | Speedup | Throughput |
 | :--- | ---: | ---: | ---: | ---: |
-| 16 MiB / 2,000-Error Cascade + LibMamba Log Autopsy (`Path`) | 362.14 ms | 12,267.07 ms (Python) | **33.87x** | 44.18 MB/s |
-| Conda Multi-Output Recipe Rendering (`native_zero_dep` vs `conda-build` API) | 2.12 ms (native) | 623.12 ms (`conda_build.api`) | **294.48x** | 472.6 ops/s |
-| `.conda` v2 Zstd Proof (13.2 MiB unpacked) vs Pure-Python RFC 8878 (Py 3.10-3.13) | 947.75 ms | 1,752.55 ms (pure Zstd) | **1.85x** | 13.90 MB/s |
-| 192-Recipe Build-Wave & `run_exports` Fixed-Point (`prove_waves`, 5 waves) | 138.78 ms | 205.85 ms (Python) | **1.48x** | 1,383.4 rec/s |
-| Batch 200-Recipe Galois + MUS (Persistent `--worker-loop` vs Single-Shot Rust) | 646.34 ms | 1,025.12 ms (oneshot) | **1.59x** | 309.4 ops/s |
-| 32 MiB Multi-Prefix Relocation & `.pyc` Scan (8 prefixes) | 1,606.32 ms | 1,027.07 ms (Py C/SHA-NI) | 0.64x | 19.93 MB/s |
-| 5-Plane Revdep (250 ABI syms) + 1,000-File Anti-XZ Notary | 241.21 ms | 180.02 ms (Python) | 0.75x | 4.1 ops/s |
-| Dual 128-Member `Q0..Q3` Merkle Bisection (`bisect_builds`, 16 MiB, 8 steps) | 2,271.12 ms | 615.72 ms (Py C zlib/SHA-NI) | 0.27x | 7.04 MB/s |
+| 4 MiB / 400-Error Cascade + LibMamba Autopsy | 107.73 ms | 2,138.27 ms (Python) | **19.85x** | 37.13 MB/s |
+| Conda Recipe Render (`native` vs `conda-build`) | 0.72 ms | 1,187.87 ms (`cb.api`) | **1,640.70x** | 1,381.2 ops/s |
+| `.conda` v2 Zstd Proof vs Pure RFC 8878 | 32.59 ms | 57.73 ms (pure Zstd) | **1.77x** | 78.22 MB/s |
+| 4 MiB Multi-Prefix & `.pyc` Scan (8 prefixes) | 49.18 ms | 52.73 ms (Python) | **1.07x** | 81.62 MB/s |
 
-See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for p95 latency, Python 3.14 C `libzstd`/SHA-NI comparisons, and architectural trade-off notes, or reproduce locally with `python3 benchmarks/bench_rust_vs_python.py --quick`.
+#### Static Provers (v0.2.0 and v0.3.0)
+
+| Prover Workload | Rust Median | Python Median | Speedup | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| `prove_freethread` (`cp314t`, 10 modules) | 0.56 ms | 1.92 ms | **3.41x** | 1,776.2 ops/s |
+| `prove_clobber` (32 split-output files) | 0.60 ms | 1.50 ms | **2.49x** | 1,663.9 ops/s |
+| `prove_pip_bridge` (8 modules + RECORD) | 0.59 ms | 1.31 ms | **2.23x** | 1,709.4 ops/s |
+| `prove_script` (25-line POSIX build script) | 0.51 ms | 0.90 ms | **1.78x** | 1,980.2 ops/s |
+| `prove_dlopen` (ELF + `ctypes` lattice) | 0.59 ms | 0.99 ms | **1.68x** | 1,689.2 ops/s |
+
+#### Sysroot, Provenance, Waves, and Parity
+
+| Prover Workload | Rust Median | Python Median | Speedup | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| `prove_sysroot` (glibc 2.17 + `linux-64`) | 0.46 ms | 0.70 ms | **1.54x** | 2,197.8 ops/s |
+| `prove_provenance` (Apache-2.0 + zero-fuzz patch) | 0.78 ms | 0.89 ms | **1.14x** | 1,282.1 ops/s |
+| `prove_waves` (40 recipes, 4 waves, `cp314t`) | 15.09 ms | 15.35 ms | **1.02x** | 2,650.9 rec/s |
+| `prove_recipe_v1` (CEP-13 + CFEP-25 parity) | 0.43 ms | 0.30 ms | 0.69x | 2,304.1 ops/s |
+
+See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 16 workloads (including `prove_revdep` + `notarize_release`, `prove_recipe` batch IPC, and `bisect_builds` `Q0..Q3`), p95 latency, and architectural trade-off notes, or reproduce locally with `python3 benchmarks/bench_rust_vs_python.py --quick`.
 
 ## When NOT to Use / Advisory Boundaries
 

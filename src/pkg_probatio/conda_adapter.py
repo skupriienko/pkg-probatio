@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import io
 import itertools
 import logging
@@ -282,6 +283,36 @@ def _os_family(subdir: str) -> str:
     return "linux"
 
 
+def normalize_variant_override(variant: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize single-element list variant overrides to scalars and reject multi-value/dict."""
+    if variant is None:
+        return None
+    if not isinstance(variant, dict):
+        raise ValueError("INVALID_VARIANT_OVERRIDE: variant must be a mapping")
+    out: dict[str, Any] = {}
+    for raw_k, val in variant.items():
+        key = str(raw_k)
+        if isinstance(val, dict):
+            raise ValueError(
+                f"INVALID_VARIANT_OVERRIDE: variant override for {key!r} must be a scalar "
+                "or 1-element list, got dict"
+            )
+        if isinstance(val, list | tuple):
+            if len(val) != 1:
+                raise ValueError(
+                    f"INVALID_VARIANT_OVERRIDE: variant override for {key!r} must contain "
+                    f"exactly 1 value for single-variant render, got {len(val)}"
+                )
+            val = val[0]
+            if isinstance(val, list | tuple | dict):
+                raise ValueError(
+                    f"INVALID_VARIANT_OVERRIDE: variant override for {key!r} must contain "
+                    f"a scalar value, got {type(val).__name__}"
+                )
+        out[key] = val
+    return out
+
+
 def build_selector_context(
     target_platform: str = "linux-64",
     build_platform: str | None = None,
@@ -304,7 +335,7 @@ def build_selector_context(
     is_ppc64le = t_sub == "linux-ppc64le"
     is_s390x = t_sub == "linux-s390x"
 
-    var_map = dict(variant or {})
+    var_map = normalize_variant_override(variant) or {}
     py_val = _extract_major_minor_int(var_map.get("python"), 312)
     np_val = _extract_major_minor_int(var_map.get("numpy"), 23)
 
@@ -2112,6 +2143,22 @@ def _resolve_deferred_pin(
 def _variant_version(variant: dict[str, Any], pkg: str) -> str:
     for key in (pkg, pkg.replace("-", "_")):
         val = variant.get(key)
+        if isinstance(val, dict):
+            raise ValueError(
+                f"INVALID_VARIANT_OVERRIDE: variant override for {pkg!r} must be scalar, got dict"
+            )
+        if isinstance(val, list | tuple):
+            if len(val) != 1:
+                raise ValueError(
+                    f"INVALID_VARIANT_OVERRIDE: variant override for {pkg!r} must contain "
+                    f"exactly 1 value for single-variant render, got {len(val)}"
+                )
+            val = val[0]
+            if isinstance(val, list | tuple | dict):
+                raise ValueError(
+                    f"INVALID_VARIANT_OVERRIDE: variant override for {pkg!r} must contain "
+                    f"a scalar value, got {type(val).__name__}"
+                )
         if val is not None and not isinstance(val, bool) and str(val).strip() not in ("", "None"):
             return str(val).strip()
     return ""
@@ -2810,8 +2857,8 @@ def _try_conda_build_api_render(
 ) -> dict[str, Any] | None:
     """Offline conda_build.api.render hook when use_conda_build_api=True and installed."""
     try:
-        from conda_build import api as cb_api
-        from conda_build.config import Config as CbConfig
+        cb_api: Any = importlib.import_module("conda_build.api")
+        cb_config_cls: Any = importlib.import_module("conda_build.config").Config
     except ImportError:
         return None
 
@@ -2843,7 +2890,7 @@ def _try_conda_build_api_render(
             lg.disabled = True
             lg.setLevel(logging.CRITICAL + 10)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            cfg = CbConfig(platform=plat, arch=arch, verbose=False, debug=False)
+            cfg = cb_config_cls(platform=plat, arch=arch, verbose=False, debug=False)
             render_kwargs: dict[str, Any] = {
                 "config": cfg,
                 "bypass_env_check": True,
@@ -2993,6 +3040,7 @@ def render_conda_recipe(
     use_conda_build_api: bool = False,
 ) -> dict[str, Any]:
     """Render a Conda meta.yaml recipe using a safe zero-eval Jinja2 & selector subset."""
+    variant = normalize_variant_override(variant)
     if use_conda_build_api:
         api_res = _try_conda_build_api_render(
             meta_yaml,

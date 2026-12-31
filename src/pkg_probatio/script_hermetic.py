@@ -2057,27 +2057,69 @@ def _tokenize_bat(content: str) -> list[_Cmd]:
 
 
 def _is_bat_errorlevel_exit_guard(cmds: list[_Cmd], idx: int) -> bool:
-    """Return True if cmds[idx] checks errorlevel and exits on failure."""
+    """Return True if cmds[idx] checks errorlevel and exits on failure (inline or block)."""
     if idx >= len(cmds):
         return False
-    lows = [w.text.lower() for w in cmds[idx].words]
+    words = cmds[idx].words
+    lows = [w.text.lower() for w in words]
     if not lows or lows[0] != "if":
         return False
-    joined = " ".join(lows)
-    checks_err = (
-        "errorlevel" in joined
-        or "%errorlevel%" in joined
-        or "!errorlevel!" in joined
-    )
-    if not checks_err:
+    if not any("errorlevel" in w for w in lows):
         return False
-    if "exit" in lows or "(exit" in lows:
-        return True
-    # Multi-line block: `if errorlevel 1 (` followed by `exit /b 1`
-    if lows[-1] == "(" and idx + 1 < len(cmds):
-        nxt_lows = [w.text.lower() for w in cmds[idx + 1].words]
-        if nxt_lows and nxt_lows[0] == "exit":
+    # Reject negated checks like `if not errorlevel 1` or `if %errorlevel% == 0` / `equ 0`.
+    for pos, w in enumerate(lows):
+        if "errorlevel" in w and pos > 0 and lows[pos - 1] == "not":
+            return False
+    if ("equ" in lows or "==" in lows or "=='0'" in lows or '=="0"' in lows) and "neq" not in lows:
+        joined = " ".join(lows)
+        if "equ 0" in joined or "== 0" in joined or "==0" in joined:
+            return False
+
+    for word_tok in words:
+        stripped = word_tok.text.lstrip("(").rstrip(")")
+        if stripped and _cmd_basename(stripped, is_bat=True) == "exit":
             return True
+
+    depth = 0
+    for tok in words:
+        if not tok.quoted:
+            depth += tok.text.count("(") - tok.text.count(")")
+            if depth < 0:
+                return False
+    if depth <= 0:
+        return False
+
+    for c in cmds[idx + 1 :]:
+        cwords = c.words
+        if not cwords:
+            continue
+        head_tok = ""
+        depth_at_head = depth
+        for tok in cwords:
+            if not tok.quoted and all(ch == "(" for ch in tok.text):
+                depth_at_head += len(tok.text)
+                continue
+            raw = tok.text
+            if not tok.quoted:
+                while raw.startswith("("):
+                    depth_at_head += 1
+                    raw = raw[1:]
+                raw = raw.rstrip(")")
+            head_tok = raw
+            break
+
+        if head_tok and depth_at_head == 1 and _cmd_basename(head_tok, is_bat=True) == "exit":
+            return True
+
+        for tok in cwords:
+            if not tok.quoted:
+                for ch in tok.text:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            return False
     return False
 
 

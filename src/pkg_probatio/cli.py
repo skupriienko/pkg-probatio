@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from pkg_probatio.build_autopsy import autopsy_build, window_build_log
-from pkg_probatio.conda_adapter import render_conda_recipe
+from pkg_probatio.conda_adapter import normalize_variant_override, render_conda_recipe
 from pkg_probatio.contracts import (
     MAX_ARCHIVE_BYTES,
     MAX_EXPANSION_RATIO,
+    MAX_LOG_BYTES,
     MAX_STDIN_BYTES,
     check_payload_size,
     sanitize_text_fail_closed,
@@ -23,14 +24,19 @@ from pkg_probatio.contracts import (
 from pkg_probatio.dlopen_lattice import prove_dlopen
 from pkg_probatio.freethread_abi import prove_freethread
 from pkg_probatio.payload_closure import prove_payload
+from pkg_probatio.pip_bridge import prove_pip_bridge
 from pkg_probatio.pipeline import certify_lifecycle
+from pkg_probatio.provenance_audit import prove_provenance
 from pkg_probatio.quotient_bisect import bisect_builds
 from pkg_probatio.recipe_galois import normalize_recipe_manifest, prove_recipe
+from pkg_probatio.recipe_v1_parity import prove_recipe_v1
 from pkg_probatio.release_notary import notarize_release
 from pkg_probatio.report import render_ascii_dossier, render_html_dossier, render_svg_dossier
 from pkg_probatio.revdep_regress import prove_revdep
 from pkg_probatio.rust_bridge import doctor_status
 from pkg_probatio.script_hermetic import prove_script
+from pkg_probatio.split_clobber import prove_clobber
+from pkg_probatio.sysroot_floor import prove_sysroot
 from pkg_probatio.wave_pinch import prove_waves
 
 
@@ -126,8 +132,8 @@ def _parse_variant_arg(raw: str) -> dict[str, Any] | None:
         parsed = json.loads(clean)
         if not isinstance(parsed, dict):
             raise ValueError("expected JSON object for --variant")
-        return parsed
-    return _read_json_source(raw)
+        return normalize_variant_override(parsed)
+    return normalize_variant_override(_read_json_source(raw))
 
 
 def _add_conda_recipe_args(parser: argparse.ArgumentParser) -> None:
@@ -239,8 +245,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_aut.add_argument(
         "--max-log-bytes",
         type=int,
-        default=MAX_ARCHIVE_BYTES,
-        help=f"Maximum build log size in bytes (default: {MAX_ARCHIVE_BYTES}).",
+        default=MAX_LOG_BYTES,
+        help=f"Maximum build log size in bytes (default: {MAX_LOG_BYTES}).",
     )
     p_aut.add_argument("--json", action="store_true")
     p_aut.add_argument("--no-rust", action="store_true")
@@ -263,6 +269,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Allowed pattern for dynamic Top candidates.",
+    )
+    p_dlo.add_argument(
+        "--exclude-tests",
+        action="store_true",
+        help="Skip shipped test files and test directories during dynamic-loader scanning.",
     )
     p_dlo.add_argument(
         "--max-archive-bytes",
@@ -398,6 +409,71 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bis.add_argument("--json", action="store_true")
     p_bis.add_argument("--no-rust", action="store_true")
 
+    p_sys = sub.add_parser(
+        "prove-sysroot",
+        help="Prove binary sysroot floors, target subdir arch alignment, and stack safety.",
+    )
+    p_sys.add_argument("input", help="Archive path, JSON manifest, or '-' for stdin.")
+    p_sys.add_argument("--declared-glibc", default="")
+    p_sys.add_argument("--declared-osx", default="")
+    p_sys.add_argument("--declared-cuda", default="")
+    p_sys.add_argument("--declared-cxxabi", default="")
+    p_sys.add_argument("--target-subdir", default="")
+    p_sys.add_argument("--allow-executable-stack", action="store_true")
+    p_sys.add_argument("--max-archive-bytes", type=int, default=MAX_ARCHIVE_BYTES)
+    p_sys.add_argument("--max-expansion-ratio", type=int, default=MAX_EXPANSION_RATIO)
+    p_sys.add_argument("--json", action="store_true")
+    p_sys.add_argument("--no-rust", action="store_true")
+
+    p_pip = sub.add_parser(
+        "prove-pip-bridge",
+        help="Prove Conda-Pip metadata bridge, RECORD integrity, and CFEP-25 purity.",
+    )
+    p_pip.add_argument("input", help="Archive path, JSON manifest, or '-' for stdin.")
+    p_pip.add_argument("--python-min", default="")
+    p_pip.add_argument("--no-strict-record", action="store_true")
+    p_pip.add_argument("--max-archive-bytes", type=int, default=MAX_ARCHIVE_BYTES)
+    p_pip.add_argument("--max-expansion-ratio", type=int, default=MAX_EXPANSION_RATIO)
+    p_pip.add_argument("--json", action="store_true")
+    p_pip.add_argument("--no-rust", action="store_true")
+
+    p_rv1 = sub.add_parser(
+        "prove-recipe-v1",
+        help="Prove CEP-13 recipe.yaml (v1) CFEP-25, Galois SAT, and v0<->v1 parity.",
+    )
+    p_rv1.add_argument("input", help="Path to recipe.yaml, JSON manifest, or '-' for stdin.")
+    p_rv1.add_argument("--legacy-meta-yaml", default="")
+    p_rv1.add_argument("--platform", action="append", default=[])
+    p_rv1.add_argument("--no-cfep25", action="store_true")
+    p_rv1.add_argument("--json", action="store_true")
+    p_rv1.add_argument("--no-rust", action="store_true")
+
+    p_clb = sub.add_parser(
+        "prove-clobber",
+        help="Prove split-output package partition disjointness and symlink closure.",
+    )
+    p_clb.add_argument("inputs", nargs="+", help="Archive paths, JSON manifest, or '-' for stdin.")
+    p_clb.add_argument("--prefix-file", action="append", default=[])
+    p_clb.add_argument("--ignore-glob", action="append", default=[])
+    p_clb.add_argument("--no-case-collisions", action="store_true")
+    p_clb.add_argument("--no-symlinks", action="store_true")
+    p_clb.add_argument("--max-archive-bytes", type=int, default=MAX_ARCHIVE_BYTES)
+    p_clb.add_argument("--max-expansion-ratio", type=int, default=MAX_EXPANSION_RATIO)
+    p_clb.add_argument("--json", action="store_true")
+    p_clb.add_argument("--no-rust", action="store_true")
+
+    p_prv = sub.add_parser(
+        "prove-provenance",
+        help="Prove archive safety, zero-fuzz patch anchoring, and license attribution.",
+    )
+    p_prv.add_argument("input", help="Archive path, JSON manifest, or '-' for stdin.")
+    p_prv.add_argument("--declared-license", default="")
+    p_prv.add_argument("--no-thirdparty-on-static", action="store_true")
+    p_prv.add_argument("--max-archive-bytes", type=int, default=MAX_ARCHIVE_BYTES)
+    p_prv.add_argument("--max-expansion-ratio", type=int, default=MAX_EXPANSION_RATIO)
+    p_prv.add_argument("--json", action="store_true")
+    p_prv.add_argument("--no-rust", action="store_true")
+
     p_doc = sub.add_parser("doctor", help="Report Python and Pure Safe Rust worker health.")
     p_doc.add_argument("--json", action="store_true")
     p_doc.add_argument("--no-rust", action="store_true")
@@ -431,6 +507,16 @@ def _dispatch_subcommand(args: argparse.Namespace) -> dict[str, Any]:
         return _run_cli_script(args, use_rust=use_rust)
     if cmd == "bisect-builds":
         return _run_cli_bisect(args, use_rust=use_rust)
+    if cmd == "prove-sysroot":
+        return _run_cli_sysroot(args, use_rust=use_rust)
+    if cmd == "prove-pip-bridge":
+        return _run_cli_pip_bridge(args, use_rust=use_rust)
+    if cmd == "prove-recipe-v1":
+        return _run_cli_recipe_v1(args, use_rust=use_rust)
+    if cmd == "prove-clobber":
+        return _run_cli_clobber(args, use_rust=use_rust)
+    if cmd == "prove-provenance":
+        return _run_cli_provenance(args, use_rust=use_rust)
     return certify_lifecycle(_read_json_source(args.input, allow_bidi=True), use_rust=use_rust)
 
 
@@ -621,7 +707,7 @@ def _run_cli_autopsy(args: argparse.Namespace, *, use_rust: bool) -> dict[str, A
                     parsed, cells=cells, events=events, build_succeeded=build_succeeded
                 )
                 return autopsy_build(merged, max_log_bytes=max_log_bytes, use_rust=use_rust)
-        if len(raw.encode("utf-8")) > MAX_ARCHIVE_BYTES:
+        if len(raw.encode("utf-8")) > MAX_LOG_BYTES:
             return _run_windowed_autopsy_payload(
                 raw,
                 cells=cells,
@@ -681,6 +767,7 @@ def _run_cli_dlopen(args: argparse.Namespace, *, use_rust: bool) -> dict[str, An
     target = str(args.input)
     max_arc = int(args.max_archive_bytes)
     max_rat = int(args.max_expansion_ratio)
+    exclude_tests = bool(args.exclude_tests)
     if target == "-" or target.endswith(".json"):
         obj = _read_json_source(target)
         exports = (
@@ -698,11 +785,13 @@ def _run_cli_dlopen(args: argparse.Namespace, *, use_rust: bool) -> dict[str, An
             if args.allow_top
             else None
         )
+        eff_exclude = bool(exclude_tests or obj.get("exclude_tests", False))
         return prove_dlopen(
             obj,
             declared_run_exports=exports,
             dlopen_allowlist=allowlist,
             allow_top_patterns=top_pats,
+            exclude_tests=eff_exclude,
             max_archive_bytes=max_arc,
             max_expansion_ratio=max_rat,
             use_rust=use_rust,
@@ -714,6 +803,7 @@ def _run_cli_dlopen(args: argparse.Namespace, *, use_rust: bool) -> dict[str, An
         declared_run_exports=list(args.run_export),
         dlopen_allowlist=list(args.allowlist),
         allow_top_patterns=list(args.allow_top),
+        exclude_tests=exclude_tests,
         max_archive_bytes=max_arc,
         max_expansion_ratio=max_rat,
         use_rust=use_rust,
@@ -850,6 +940,122 @@ def _run_cli_bisect(args: argparse.Namespace, *, use_rust: bool) -> dict[str, An
         ignore_code_signatures=ignore_sig,
         max_archive_bytes=max_arc,
         max_expansion_ratio=max_rat,
+        use_rust=use_rust,
+    )
+
+
+def _run_cli_sysroot(args: argparse.Namespace, *, use_rust: bool) -> dict[str, Any]:
+    target = str(args.input)
+    source: dict[str, Any] | Path
+    if target == "-" or target.endswith(".json"):
+        source = _read_json_source(target)
+    else:
+        source = Path(target)
+        _require_regular_file(source)
+    return prove_sysroot(
+        source,
+        declared_glibc=str(args.declared_glibc or ""),
+        declared_osx=str(args.declared_osx or ""),
+        declared_cuda=str(args.declared_cuda or ""),
+        declared_cxxabi=str(args.declared_cxxabi or ""),
+        target_subdir=str(args.target_subdir or ""),
+        allow_executable_stack=bool(args.allow_executable_stack),
+        max_archive_bytes=int(args.max_archive_bytes),
+        max_expansion_ratio=int(args.max_expansion_ratio),
+        use_rust=use_rust,
+    )
+
+
+def _run_cli_pip_bridge(args: argparse.Namespace, *, use_rust: bool) -> dict[str, Any]:
+    target = str(args.input)
+    source: dict[str, Any] | Path
+    if target == "-" or target.endswith(".json"):
+        source = _read_json_source(target)
+    else:
+        source = Path(target)
+        _require_regular_file(source)
+    return prove_pip_bridge(
+        source,
+        python_min=str(args.python_min or ""),
+        strict_record=not bool(args.no_strict_record),
+        max_archive_bytes=int(args.max_archive_bytes),
+        max_expansion_ratio=int(args.max_expansion_ratio),
+        use_rust=use_rust,
+    )
+
+
+def _run_cli_recipe_v1(args: argparse.Namespace, *, use_rust: bool) -> dict[str, Any]:
+    target = str(args.input)
+    source: dict[str, Any] | str | Path
+    if target == "-":
+        raw = _read_text_source("-")
+        if raw.lstrip().startswith("{"):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("expected JSON object root")
+            source = parsed
+        else:
+            source = raw
+    else:
+        p = Path(target)
+        _require_regular_file(p)
+        if p.suffix.lower() == ".json":
+            source = _read_json_source(target)
+        else:
+            _read_text_source(target)
+            source = p
+    legacy = Path(str(args.legacy_meta_yaml)) if args.legacy_meta_yaml else None
+    if legacy is not None:
+        _require_regular_file(legacy)
+    plats = list(args.platform) if args.platform else None
+    return prove_recipe_v1(
+        source,
+        legacy_meta_yaml=legacy,
+        platforms=plats,
+        enforce_cfep25=not bool(args.no_cfep25),
+        use_rust=use_rust,
+    )
+
+
+def _run_cli_clobber(args: argparse.Namespace, *, use_rust: bool) -> dict[str, Any]:
+    inputs = [str(x) for x in args.inputs]
+    pfx = list(args.prefix_file) if args.prefix_file else None
+    globs = list(args.ignore_glob) if args.ignore_glob else None
+    if len(inputs) == 1 and (inputs[0] == "-" or inputs[0].endswith(".json")):
+        source: dict[str, Any] | list[Path | str] = _read_json_source(inputs[0])
+    else:
+        paths: list[Path | str] = []
+        for item in inputs:
+            p = Path(item)
+            _require_regular_file(p)
+            paths.append(p)
+        source = paths
+    return prove_clobber(
+        source,
+        prefix_files=pfx,
+        ignore_globs=globs,
+        check_case_collisions=not bool(args.no_case_collisions),
+        check_symlinks=not bool(args.no_symlinks),
+        max_archive_bytes=int(args.max_archive_bytes),
+        max_expansion_ratio=int(args.max_expansion_ratio),
+        use_rust=use_rust,
+    )
+
+
+def _run_cli_provenance(args: argparse.Namespace, *, use_rust: bool) -> dict[str, Any]:
+    target = str(args.input)
+    source: dict[str, Any] | Path
+    if target == "-" or target.endswith(".json"):
+        source = _read_json_source(target)
+    else:
+        source = Path(target)
+        _require_regular_file(source)
+    return prove_provenance(
+        source,
+        declared_license=str(args.declared_license or ""),
+        require_thirdparty_on_static=not bool(args.no_thirdparty_on_static),
+        max_archive_bytes=int(args.max_archive_bytes),
+        max_expansion_ratio=int(args.max_expansion_ratio),
         use_rust=use_rust,
     )
 

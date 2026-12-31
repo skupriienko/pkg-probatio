@@ -34,6 +34,7 @@ from pkg_probatio.payload_closure import (
     MAX_TRUSTED_ARCHIVE_BYTES,
     _ArchiveEscapeError,
     _DecompressionBombError,
+    _format_bomb_hint_py,
     _is_escaping_link,
     _is_unsafe_member_path,
     _load_archive_bundle,
@@ -1467,7 +1468,12 @@ def _python_bisect_builds(ir: dict[str, Any]) -> dict[str, Any]:
                     raw_sha256_left=cur_l,
                     raw_sha256_right="",
                     reason_code="BLACK_DECOMPRESSION_BOMB",
-                    witness={"side": side_name, "detail": str(exc)},
+                    witness={
+                        "side": side_name,
+                        "detail": str(exc),
+                        "hint": _format_bomb_hint_py(max_archive_bytes),
+                        "max_archive_bytes": max_archive_bytes,
+                    },
                 )
             except _ArchiveEscapeError as exc:
                 cur_l = loaded[0][0] if loaded else ""
@@ -1819,7 +1825,12 @@ def bisect_builds(
                 raw_sha256_left=cur_l,
                 raw_sha256_right="",
                 reason_code="BLACK_DECOMPRESSION_BOMB",
-                witness={"side": side_name, "detail": str(exc)},
+                witness={
+                    "side": side_name,
+                    "detail": str(exc),
+                    "hint": _format_bomb_hint_py(max_archive_bytes),
+                    "max_archive_bytes": max_archive_bytes,
+                },
             )
         except _ArchiveEscapeError as exc:
             cur_l = loaded_sides[0][0] if loaded_sides else ""

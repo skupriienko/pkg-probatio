@@ -2315,30 +2315,92 @@ fn is_bat_errorlevel_exit_guard(cmds: &[Cmd], idx: usize) -> bool {
     let Some(cmd) = cmds.get(idx) else {
         return false;
     };
-    let lows: Vec<String> = cmd.words.iter().map(|w| w.text.to_ascii_lowercase()).collect();
+    let words = &cmd.words;
+    let lows: Vec<String> = words.iter().map(|w| w.text.to_ascii_lowercase()).collect();
     if lows.first().map(String::as_str) != Some("if") {
         return false;
     }
-    let joined = lows.join(" ");
-    let checks_err = joined.contains("errorlevel")
-        || joined.contains("%errorlevel%")
-        || joined.contains("!errorlevel!");
-    if !checks_err {
+    if !lows.iter().any(|w| w.contains("errorlevel")) {
         return false;
     }
-    if lows.iter().any(|w| w == "exit" || w == "(exit") {
-        return true;
+    for (pos, w) in lows.iter().enumerate() {
+        if w.contains("errorlevel") && pos > 0 && lows[pos - 1] == "not" {
+            return false;
+        }
     }
-    if lows.last().map(String::as_str) == Some("(") {
-        if let Some(nxt) = cmds.get(idx + 1) {
-            if nxt
-                .words
-                .first()
-                .map(|w| w.text.to_ascii_lowercase())
-                .as_deref()
-                == Some("exit")
-            {
-                return true;
+    let has_eq0 = lows.iter().any(|w| w == "equ" || w == "==" || w == "==0");
+    if has_eq0 && !lows.iter().any(|w| w == "neq") {
+        let joined = lows.join(" ");
+        if joined.contains("equ 0") || joined.contains("== 0") || joined.contains("==0") {
+            return false;
+        }
+    }
+
+    for w in words {
+        let stripped = w.text.trim_start_matches('(').trim_end_matches(')');
+        if !stripped.is_empty() && cmd_basename(stripped, true) == "exit" {
+            return true;
+        }
+    }
+
+    let mut depth: i32 = 0;
+    for tok in words {
+        if !tok.quoted {
+            for ch in tok.text.chars() {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if depth <= 0 {
+        return false;
+    }
+
+    for c in cmds.iter().skip(idx + 1) {
+        if c.words.is_empty() {
+            continue;
+        }
+        let mut head_tok = String::new();
+        let mut depth_at_head = depth;
+        for tok in &c.words {
+            if !tok.quoted && tok.text.chars().all(|ch| ch == '(') {
+                depth_at_head += tok.text.chars().count() as i32;
+                continue;
+            }
+            let mut raw = tok.text.as_str();
+            if !tok.quoted {
+                while let Some(rest) = raw.strip_prefix('(') {
+                    depth_at_head += 1;
+                    raw = rest;
+                }
+                raw = raw.trim_end_matches(')');
+            }
+            head_tok = raw.to_string();
+            break;
+        }
+
+        if !head_tok.is_empty() && depth_at_head == 1 && cmd_basename(&head_tok, true) == "exit" {
+            return true;
+        }
+
+        for tok in &c.words {
+            if !tok.quoted {
+                for ch in tok.text.chars() {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            return false;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2834,5 +2896,13 @@ mod tests {
         let bat_clean = "cmake -S . -B build\nif errorlevel 1 exit 1\nninja -C build || exit /b 1\n";
         let r4 = handle_prove_script(&make_req("bld.bat", "bat", bat_clean, false));
         assert_eq!(get_str_field(&r4, "verdict"), "WHITE");
+
+        let bat_block = "\"%PYTHON%\" -m build --wheel --no-isolation ^\n  -Cbuilddir=builddir\nif errorlevel 1 (\n  type builddir\\meson-logs\\meson-log.txt\n  exit /b 1\n)\n";
+        let r5 = handle_prove_script(&make_req("bld.bat", "bat", bat_block, false));
+        assert_eq!(get_str_field(&r5, "verdict"), "WHITE");
+
+        let bat_else_trap = "\"%PYTHON%\" -m build --wheel --no-isolation\nif errorlevel 1 (\n  echo failed\n) else (\n  exit /b 1\n)\n";
+        let r6 = handle_prove_script(&make_req("bld.bat", "bat", bat_else_trap, false));
+        assert_eq!(get_str_field(&r6, "reason_code"), "BLACK_SCRIPT_FAIL_OPEN");
     }
 }

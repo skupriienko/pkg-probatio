@@ -1222,17 +1222,28 @@ def _detect_conda_python_variant(index: dict[str, Any]) -> tuple[str | None, boo
     build = str(index.get("build", "") or "")
     depends = [str(d) for d in index.get("depends", []) if isinstance(d, str)]
     m_build = _RE_PY_BUILD_TAG.search(build)
-    if m_build:
-        return f"3.{m_build.group(1)}", bool(m_build.group(2))
+    build_ver = f"3.{m_build.group(1)}" if m_build else None
+    build_has_t = bool(m_build.group(2)) if m_build else False
+
     for dep in depends:
+        pkg_name = _extract_dep_pkg_name(dep)
         low = dep.lower()
-        if "python-freethreading" in low:
+        if "python-freethreading" in low or "freethreading" in pkg_name:
             m_ft = re.search(r"3\.(\d+)", low)
-            return (f"3.{m_ft.group(1)}" if m_ft else None), True
-        if low.startswith("python_abi"):
+            return (f"3.{m_ft.group(1)}" if m_ft else build_ver), True
+        if pkg_name == "python_abi":
             m_abi = _RE_PY_BUILD_TAG.search(low)
             if m_abi:
                 return f"3.{m_abi.group(1)}", bool(m_abi.group(2))
+        if pkg_name == "python":
+            parts = low.split()
+            if len(parts) >= 3:
+                m_py = _RE_PY_BUILD_TAG.search(parts[2])
+                if m_py:
+                    return f"3.{m_py.group(1)}", bool(m_py.group(2))
+
+    if m_build:
+        return build_ver, True if build_has_t else None
     return None, None
 
 
@@ -1298,10 +1309,25 @@ def verify_conda_artifact_variant(
                                 "member": p,
                             }
                         )
-            m_so = _RE_CPYTHON_SO_TAG.search(p)
-            if m_so:
-                so_ver, so_t = f"3.{m_so.group(1)}", bool(m_so.group(2))
-                if (is_ft != so_t) or (py_ver is not None and so_ver != py_ver):
+            if _is_compiled_extension_path(p):
+                m_so = _RE_CPYTHON_SO_TAG.search(p)
+                if m_so:
+                    so_ver, so_t = f"3.{m_so.group(1)}", bool(m_so.group(2))
+                    if (is_ft != so_t) or (py_ver is not None and so_ver != py_ver):
+                        violations.append(
+                            {
+                                "check": (
+                                    "freethreaded_abi_tag_mismatch"
+                                    if is_ft
+                                    else "gil_abi_tag_mismatch"
+                                ),
+                                "member": p,
+                            }
+                        )
+            m_pyd = _RE_WIN_PYD_TAG.search(p)
+            if m_pyd and p.lower().endswith(".pyd"):
+                pyd_ver, pyd_t = f"3.{m_pyd.group(1)}", bool(m_pyd.group(2))
+                if (is_ft != pyd_t) or (py_ver is not None and pyd_ver != py_ver):
                     violations.append(
                         {
                             "check": (
@@ -1312,15 +1338,46 @@ def verify_conda_artifact_variant(
                             "member": p,
                         }
                     )
+    elif py_ver is not None and noarch != "python":
+        is_win = subdir.startswith("win-")
+        for p in paths:
+            if not is_win:
+                m_dir = _RE_SITE_PKG_DIR.match(p)
+                if m_dir:
+                    obs_ver, obs_t = m_dir.group(1), bool(m_dir.group(2))
+                    if obs_ver != py_ver:
+                        suffix = "t" if obs_t else ""
+                        violations.append(
+                            {
+                                "check": "python_version_site_packages_mismatch",
+                                "expected_prefix": f"lib/python{py_ver}{suffix}/site-packages/",
+                                "member": p,
+                            }
+                        )
+            if _is_compiled_extension_path(p):
+                m_so = _RE_CPYTHON_SO_TAG.search(p)
+                if m_so:
+                    so_ver, so_t = f"3.{m_so.group(1)}", bool(m_so.group(2))
+                    if so_ver != py_ver:
+                        violations.append(
+                            {
+                                "check": (
+                                    "freethreaded_abi_tag_mismatch"
+                                    if so_t
+                                    else "gil_abi_tag_mismatch"
+                                ),
+                                "member": p,
+                            }
+                        )
             m_pyd = _RE_WIN_PYD_TAG.search(p)
             if m_pyd and p.lower().endswith(".pyd"):
                 pyd_ver, pyd_t = f"3.{m_pyd.group(1)}", bool(m_pyd.group(2))
-                if (is_ft != pyd_t) or (py_ver is not None and pyd_ver != py_ver):
+                if pyd_ver != py_ver:
                     violations.append(
                         {
                             "check": (
                                 "freethreaded_abi_tag_mismatch"
-                                if is_ft
+                                if pyd_t
                                 else "gil_abi_tag_mismatch"
                             ),
                             "member": p,
@@ -2430,6 +2487,16 @@ def _write_binary_arena(
     return arena_path, compact_members, offset
 
 
+def _format_bomb_hint_py(max_archive_bytes: int) -> str:
+    if max_archive_bytes < MAX_TRUSTED_ARCHIVE_BYTES:
+        suggested = min(MAX_TRUSTED_ARCHIVE_BYTES, max(max_archive_bytes * 2, 1))
+        return f"pass --max-archive-bytes >= {suggested} for this trusted artifact"
+    return (
+        f"artifact exceeds hard cap ({MAX_TRUSTED_ARCHIVE_BYTES} bytes), "
+        "member limit, or max_expansion_ratio"
+    )
+
+
 def _peek_archive_magic(path: Path) -> bytes:
     try:
         return _open_regular_file_bytes(path, 5)[:6]
@@ -2566,7 +2633,15 @@ def _prove_archive_source(
             ),
         )
         return _make_payload_resp(
-            ctx, "BLACK", "BLACK_DECOMPRESSION_BOMB", "", {"detail": str(exc)}
+            ctx,
+            "BLACK",
+            "BLACK_DECOMPRESSION_BOMB",
+            "",
+            {
+                "detail": str(exc),
+                "hint": _format_bomb_hint_py(max_archive_bytes),
+                "max_archive_bytes": max_archive_bytes,
+            },
         )
     except _ArchiveEscapeError as exc:
         esc_prof = "conda" if profile == "auto" else fallback_profile

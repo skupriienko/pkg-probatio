@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pkg-probatio"
-version = "0.2.0"
-description = "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover with Conda-build support and 10 static provers: recipe Galois MUS, archive relocation and symbol closure, CI build-log autopsy, sterile revdep bisimulation, release notary, dynamic-loader RPATH lattice, free-threaded Python ABI, multi-recipe build-wave pinch, build-script hermeticity, and quotient reproducibility bisection."
+version = "0.3.0"
+description = "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover with Conda-build support and 15 static provers: recipe Galois MUS, archive relocation and symbol closure, CI build-log autopsy, sterile revdep bisimulation, release notary, dynamic-loader RPATH lattice, free-threaded Python ABI, multi-recipe build-wave pinch, build-script hermeticity, quotient reproducibility bisection, sysroot floor, Conda-Pip bridge, CEP-13 recipe.yaml parity, split-output clobber, and provenance/license audit."
 readme = "README.md"
 authors = [
     { name = "Serhii Kupriienko", email = "61395455+skupriienko@users.noreply.github.com" }

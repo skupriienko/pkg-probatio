@@ -36,6 +36,7 @@ from pkg_probatio.payload_closure import (
     _DecompressionBombError,
     _derive_conda_metadata,
     _extract_pyc_zlib_payloads,
+    _format_bomb_hint_py,
     _is_bad_path_or_link_py,
     _is_escaping_link,
     _is_unsafe_member_path,
@@ -56,6 +57,111 @@ from pkg_probatio.rust_bridge import (
 
 _MAX_PREFIX_SET_SIZE = 32
 _MAX_BINARY_SYMBOLS = 65_536
+
+DLOPEN_DEFAULT_SYS_ALLOWLIST: tuple[str, ...] = (
+    *DEFAULT_SYS_ALLOWLIST,
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "libpthread.so",
+    "librt.so",
+    "libutil.so",
+    "libutil.so.1",
+    "libresolv.so",
+    "libresolv.so.2",
+    "libnsl.so.1",
+    "ld64.so.2",
+    "ld64.so.1",
+    "libsystem.dylib",
+    "libc.dylib",
+    "libm.dylib",
+    "libdl.dylib",
+    "libpthread.dylib",
+    "libresolv.dylib",
+    "libutil.dylib",
+    "libobjc.a.dylib",
+    "libz.1.dylib",
+    "corefoundation",
+    "foundation",
+    "security",
+    "systemconfiguration",
+    "accelerate",
+    "metal",
+    "iokit",
+    "cfnetwork",
+    "user32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "shlwapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "psapi.dll",
+    "iphlpapi.dll",
+    "userenv.dll",
+    "dbghelp.dll",
+    "version.dll",
+    "netapi32.dll",
+    "gdi32.dll",
+    "comctl32.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
+    "api-ms-win-crt-conio-l1-1-0.dll",
+    "api-ms-win-crt-multibyte-l1-1-0.dll",
+)
+
+
+def _merge_dlopen_sys_allowlist(base: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in (*base, *DLOPEN_DEFAULT_SYS_ALLOWLIST):
+        low = item.lower()
+        if item and low not in seen:
+            seen.add(low)
+            out.append(item)
+    return out
+
+
+def _is_shipped_test_member(path: str) -> bool:
+    norm = _strip_dot_slash(path.replace("\\", "/")).lower()
+    segs = [s for s in norm.split("/") if s and s != "."]
+    if not segs:
+        return False
+    if any(seg in ("tests", "test") for seg in segs[:-1]):
+        return True
+    base = segs[-1]
+    if base == "conftest.py":
+        return True
+    if base.endswith((".py", ".c", ".cc", ".cpp", ".cxx", ".rs")):
+        stem = base.rsplit(".", 1)[0]
+        if (
+            base.startswith(("test_", "tests_"))
+            or stem.endswith(("_test", "_tests"))
+        ):
+            return True
+    if base.endswith(".pyc"):
+        stem = base.split(".", 1)[0]
+        if (
+            stem == "conftest"
+            or stem.startswith(("test_", "tests_"))
+            or stem.endswith(("_test", "_tests"))
+        ):
+            return True
+    return False
 
 _MACHO_LAYOUTS: dict[int, tuple[int, bool, bool]] = {
     0xFEEDFACE: (28, False, False),
@@ -2068,18 +2174,19 @@ def _compute_dlopen_pre_ir_sha(
     declared_run_exports: list[str],
     dlopen_allowlist: list[str],
     allow_top_patterns: list[str],
+    *,
+    exclude_tests: bool = False,
 ) -> str:
-    return sha256_text(
-        canonical_json(
-            {
-                "allow_top_patterns": allow_top_patterns,
-                "artifact_sha256": artifact_sha256,
-                "cmd": "prove_dlopen",
-                "declared_run_exports": declared_run_exports,
-                "dlopen_allowlist": dlopen_allowlist,
-            }
-        )
-    )
+    obj: dict[str, Any] = {
+        "allow_top_patterns": allow_top_patterns,
+        "artifact_sha256": artifact_sha256,
+        "cmd": "prove_dlopen",
+        "declared_run_exports": declared_run_exports,
+        "dlopen_allowlist": dlopen_allowlist,
+    }
+    if exclude_tests:
+        obj["exclude_tests"] = True
+    return sha256_text(canonical_json(obj))
 
 
 def _compute_dlopen_malformed_sha(artifact_sha256: str) -> str:
@@ -2104,6 +2211,7 @@ def _compute_dlopen_input_sha(
     provided_libs: list[str],
     members: list[_RawMember],
     member_data_shas: list[str],
+    exclude_tests: bool = False,
 ) -> str:
     mem_arr = [
         {
@@ -2115,20 +2223,19 @@ def _compute_dlopen_input_sha(
         }
         for m, dsha in zip(members, member_data_shas, strict=True)
     ]
-    return sha256_text(
-        canonical_json(
-            {
-                "allow_top_patterns": allow_top_patterns,
-                "artifact_sha256": artifact_sha256,
-                "cmd": "prove_dlopen",
-                "declared_run_exports": declared_run_exports,
-                "dlopen_allowlist": dlopen_allowlist,
-                "members": mem_arr,
-                "provided_libs": provided_libs,
-                "sys_allowlist": sys_allowlist,
-            }
-        )
-    )
+    obj: dict[str, Any] = {
+        "allow_top_patterns": allow_top_patterns,
+        "artifact_sha256": artifact_sha256,
+        "cmd": "prove_dlopen",
+        "declared_run_exports": declared_run_exports,
+        "dlopen_allowlist": dlopen_allowlist,
+        "members": mem_arr,
+        "provided_libs": provided_libs,
+        "sys_allowlist": sys_allowlist,
+    }
+    if exclude_tests:
+        obj["exclude_tests"] = True
+    return sha256_text(canonical_json(obj))
 
 
 def _make_dlopen_resp(
@@ -2159,6 +2266,7 @@ def _prove_dlopen_resolved(
     allow_top_patterns: list[str],
     sys_allowlist: list[str],
     provided_libs: list[str],
+    exclude_tests: bool = False,
 ) -> dict[str, Any]:
     member_data_shas = [
         m.precomputed_data_sha256 if m.precomputed_data_sha256 is not None else sha256_bytes(m.data)
@@ -2173,6 +2281,7 @@ def _prove_dlopen_resolved(
         provided_libs=provided_libs,
         members=members,
         member_data_shas=member_data_shas,
+        exclude_tests=exclude_tests,
     )
 
     # Hard Security Dominance Gate (Pass 1): path/link escapes NEVER overridable.
@@ -2252,8 +2361,12 @@ def _prove_dlopen_resolved(
 
     # Collect callsites across all 4 planes.
     callsites: list[_Callsite] = []
+    excluded_test_members = 0
     for m, pbin, rdirs in zip(members, parsed_bins, resolved_rpath_map, strict=True):
         if m.kind != "file":
+            continue
+        if exclude_tests and _is_shipped_test_member(m.path):
+            excluded_test_members += 1
             continue
         low_path = m.path.lower()
         if low_path.endswith(".py") and m.data:
@@ -2384,50 +2497,60 @@ def _prove_dlopen_resolved(
     unresolved.sort(key=lambda d: (d["member"], d["line"], d["sink"], d["candidate"]))
     unbounded.sort(key=lambda d: (d["member"], d["line"], d["sink"]))
 
+    members_scanned = len(members) - excluded_test_members
     if unresolved:
         first = unresolved[0]
+        w_unres: dict[str, Any] = {
+            "candidate": first["candidate"],
+            "member": first["member"],
+            "members_scanned": members_scanned,
+            "resolved_count": resolved_count,
+            "sink": first["sink"],
+            "unbounded": unbounded,
+            "unresolved": unresolved,
+        }
+        if exclude_tests:
+            w_unres["excluded_test_members"] = excluded_test_members
         return _make_dlopen_resp(
             artifact_sha256,
             input_sha,
             "BLACK",
             "BLACK_SHADOW_DEP_UNDECLARED",
-            {
-                "candidate": first["candidate"],
-                "member": first["member"],
-                "members_scanned": len(members),
-                "resolved_count": resolved_count,
-                "sink": first["sink"],
-                "unbounded": unbounded,
-                "unresolved": unresolved,
-            },
+            w_unres,
         )
     if unbounded:
         first = unbounded[0]
+        w_unb: dict[str, Any] = {
+            "member": first["member"],
+            "members_scanned": members_scanned,
+            "resolved_count": resolved_count,
+            "sink": first["sink"],
+            "unbounded": unbounded,
+            "unresolved": unresolved,
+        }
+        if exclude_tests:
+            w_unb["excluded_test_members"] = excluded_test_members
         return _make_dlopen_resp(
             artifact_sha256,
             input_sha,
             "BLACK",
             "BLACK_UNBOUNDED_DYNAMIC_LOAD",
-            {
-                "member": first["member"],
-                "members_scanned": len(members),
-                "resolved_count": resolved_count,
-                "sink": first["sink"],
-                "unbounded": unbounded,
-                "unresolved": unresolved,
-            },
+            w_unb,
         )
+    w_ok: dict[str, Any] = {
+        "members_scanned": members_scanned,
+        "resolved_count": resolved_count,
+        "unbounded": [],
+        "unresolved": [],
+    }
+    if exclude_tests:
+        w_ok["excluded_test_members"] = excluded_test_members
     return _make_dlopen_resp(
         artifact_sha256,
         input_sha,
         "WHITE",
         "WHITE_DLOPEN_CLOSED",
-        {
-            "members_scanned": len(members),
-            "resolved_count": resolved_count,
-            "unbounded": [],
-            "unresolved": [],
-        },
+        w_ok,
     )
 
 
@@ -2439,21 +2562,32 @@ def _python_prove_dlopen(ir: dict[str, Any]) -> dict[str, Any]:
     dlopen_allowlist = [str(x) for x in ir.get("dlopen_allowlist", []) if isinstance(x, str)]
     allow_top_patterns = [str(x) for x in ir.get("allow_top_patterns", []) if isinstance(x, str)]
     provided_libs = [str(x) for x in ir.get("provided_libs", []) if isinstance(x, str)]
+    exclude_tests = bool(ir.get("exclude_tests", False))
     if "sys_allowlist" in ir and isinstance(ir["sys_allowlist"], list):
         sys_allowlist = [str(x) for x in ir["sys_allowlist"] if isinstance(x, str)]
     else:
-        sys_allowlist = list(DEFAULT_SYS_ALLOWLIST)
+        sys_allowlist = _merge_dlopen_sys_allowlist([])
 
     raw_members = ir.get("members", [])
     if isinstance(raw_members, list) and len(raw_members) > MAX_ARCHIVE_MEMBERS:
+        raw_max = int(ir.get("max_archive_bytes", MAX_ARCHIVE_BYTES))
+        max_arc = max(1, min(raw_max, MAX_TRUSTED_ARCHIVE_BYTES))
         return _make_dlopen_resp(
             artifact_sha256,
             _compute_dlopen_pre_ir_sha(
-                artifact_sha256, declared_run_exports, dlopen_allowlist, allow_top_patterns
+                artifact_sha256,
+                declared_run_exports,
+                dlopen_allowlist,
+                allow_top_patterns,
+                exclude_tests=exclude_tests,
             ),
             "BLACK",
             "BLACK_DECOMPRESSION_BOMB",
-            {"detail": "archive_expansion_limit_exceeded"},
+            {
+                "detail": "archive_expansion_limit_exceeded",
+                "hint": _format_bomb_hint_py(max_arc),
+                "max_archive_bytes": max_arc,
+            },
         )
 
     try:
@@ -2475,6 +2609,7 @@ def _python_prove_dlopen(ir: dict[str, Any]) -> dict[str, Any]:
         allow_top_patterns=allow_top_patterns,
         sys_allowlist=sys_allowlist,
         provided_libs=provided_libs,
+        exclude_tests=exclude_tests,
     )
 
 
@@ -2505,6 +2640,7 @@ def _try_direct_rust_dlopen(
     declared_run_exports: list[str],
     dlopen_allowlist: list[str],
     allow_top_patterns: list[str],
+    exclude_tests: bool,
     max_archive_bytes: int,
     max_expansion_ratio: int,
 ) -> dict[str, Any] | None:
@@ -2519,6 +2655,7 @@ def _try_direct_rust_dlopen(
         "declared_run_exports": declared_run_exports,
         "dlopen_allowlist": dlopen_allowlist,
         "allow_top_patterns": allow_top_patterns,
+        "exclude_tests": exclude_tests,
         "max_archive_bytes": max_archive_bytes,
         "max_expansion_ratio": max_expansion_ratio,
     }
@@ -2536,6 +2673,7 @@ def _prove_dlopen_archive(
     declared_run_exports: list[str],
     dlopen_allowlist: list[str],
     allow_top_patterns: list[str],
+    exclude_tests: bool,
     max_archive_bytes: int,
     max_expansion_ratio: int,
     use_rust: bool,
@@ -2560,6 +2698,7 @@ def _prove_dlopen_archive(
                 declared_run_exports=declared_run_exports,
                 dlopen_allowlist=dlopen_allowlist,
                 allow_top_patterns=allow_top_patterns,
+                exclude_tests=exclude_tests,
                 max_archive_bytes=max_archive_bytes,
                 max_expansion_ratio=max_expansion_ratio,
             )
@@ -2580,6 +2719,7 @@ def _prove_dlopen_archive(
                     declared_run_exports=declared_run_exports,
                     dlopen_allowlist=dlopen_allowlist,
                     allow_top_patterns=allow_top_patterns,
+                    exclude_tests=exclude_tests,
                     max_archive_bytes=max_archive_bytes,
                     max_expansion_ratio=max_expansion_ratio,
                 )
@@ -2602,17 +2742,29 @@ def _prove_dlopen_archive(
         return _make_dlopen_resp(
             pre_art_sha,
             _compute_dlopen_pre_ir_sha(
-                pre_art_sha, declared_run_exports, dlopen_allowlist, allow_top_patterns
+                pre_art_sha,
+                declared_run_exports,
+                dlopen_allowlist,
+                allow_top_patterns,
+                exclude_tests=exclude_tests,
             ),
             "BLACK",
             "BLACK_DECOMPRESSION_BOMB",
-            {"detail": str(exc)},
+            {
+                "detail": str(exc),
+                "hint": _format_bomb_hint_py(max_archive_bytes),
+                "max_archive_bytes": max_archive_bytes,
+            },
         )
     except _ArchiveEscapeError as exc:
         return _make_dlopen_resp(
             pre_art_sha,
             _compute_dlopen_pre_ir_sha(
-                pre_art_sha, declared_run_exports, dlopen_allowlist, allow_top_patterns
+                pre_art_sha,
+                declared_run_exports,
+                dlopen_allowlist,
+                allow_top_patterns,
+                exclude_tests=exclude_tests,
             ),
             "BLACK",
             "BLACK_ARCHIVE_LINK_OR_PATH_ESCAPE",
@@ -2629,7 +2781,11 @@ def _prove_dlopen_archive(
         return _make_dlopen_resp(
             pre_art_sha,
             _compute_dlopen_pre_ir_sha(
-                pre_art_sha, declared_run_exports, dlopen_allowlist, allow_top_patterns
+                pre_art_sha,
+                declared_run_exports,
+                dlopen_allowlist,
+                allow_top_patterns,
+                exclude_tests=exclude_tests,
             ),
             "BLACK",
             "BLACK_MALFORMED_ARCHIVE",
@@ -2637,15 +2793,16 @@ def _prove_dlopen_archive(
         )
 
     if bundle.is_conda:
-        _, exports_list, allow_list = _derive_conda_metadata(
+        _, exports_list, base_allow_list = _derive_conda_metadata(
             bundle,
             existing_slots=[],
             existing_run_exports=list(declared_run_exports),
             caller_sys_allowlist=None,
         )
+        allow_list = _merge_dlopen_sys_allowlist(base_allow_list)
     else:
         exports_list = list(declared_run_exports)
-        allow_list = list(DEFAULT_SYS_ALLOWLIST)
+        allow_list = _merge_dlopen_sys_allowlist([])
 
     arena_path, compact_members, arena_bytes_written = _write_binary_arena(bundle.members)
     try:
@@ -2659,6 +2816,7 @@ def _prove_dlopen_archive(
             "declared_run_exports": exports_list,
             "dlopen_allowlist": dlopen_allowlist,
             "allow_top_patterns": allow_top_patterns,
+            "exclude_tests": exclude_tests,
             "sys_allowlist": allow_list,
             "provided_libs": [],
         }
@@ -2690,6 +2848,7 @@ def prove_dlopen(
     declared_run_exports: list[str] | None = None,
     dlopen_allowlist: list[str] | None = None,
     allow_top_patterns: list[str] | None = None,
+    exclude_tests: bool = False,
     max_archive_bytes: int = MAX_ARCHIVE_BYTES,
     max_expansion_ratio: int = MAX_EXPANSION_RATIO,
     use_rust: bool = True,
@@ -2710,6 +2869,7 @@ def prove_dlopen(
     if isinstance(payload, dict):
         if "arena_path" in payload:
             raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        eff_exclude_tests = bool(exclude_tests or payload.get("exclude_tests", False))
         if payload.get("archive_path"):
             arc_path = Path(str(payload["archive_path"]))
             return _prove_dlopen_archive(
@@ -2729,6 +2889,7 @@ def prove_dlopen(
                     if allow_top_patterns is not None
                     else [str(x) for x in payload.get("allow_top_patterns", [])]
                 ),
+                exclude_tests=eff_exclude_tests,
                 max_archive_bytes=int(payload.get("max_archive_bytes", max_archive_bytes)),
                 max_expansion_ratio=int(payload.get("max_expansion_ratio", max_expansion_ratio)),
                 use_rust=use_rust,
@@ -2747,7 +2908,9 @@ def prove_dlopen(
             ir["allow_top_patterns"] = top_pats
         else:
             ir.setdefault("allow_top_patterns", [])
-        ir.setdefault("sys_allowlist", list(DEFAULT_SYS_ALLOWLIST))
+        ir["exclude_tests"] = eff_exclude_tests
+        if "sys_allowlist" not in ir:
+            ir["sys_allowlist"] = _merge_dlopen_sys_allowlist([])
         ir.setdefault("provided_libs", [])
         ir.setdefault("max_archive_bytes", max_archive_bytes)
         ir.setdefault("artifact_sha256", "")
@@ -2767,6 +2930,7 @@ def prove_dlopen(
         declared_run_exports=exports,
         dlopen_allowlist=allowlist,
         allow_top_patterns=top_pats,
+        exclude_tests=exclude_tests,
         max_archive_bytes=max_archive_bytes,
         max_expansion_ratio=max_expansion_ratio,
         use_rust=use_rust,

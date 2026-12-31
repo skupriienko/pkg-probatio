@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pkg_probatio.contracts import (
-    MAX_ARCHIVE_BYTES,
+    MAX_LOG_BYTES,
     MAX_STDIN_BYTES,
     RECEIPT_SCHEMA_VERSION,
     canonical_json,
@@ -802,7 +802,7 @@ def _select_window_lines(lines: list[str], budget: int) -> list[str]:
 def window_build_log(
     raw_or_path: str | Path,
     *,
-    max_log_bytes: int = MAX_ARCHIVE_BYTES,
+    max_log_bytes: int = MAX_LOG_BYTES,
     wire_budget_bytes: int = DEFAULT_WIRE_BUDGET_BYTES,
 ) -> tuple[str, dict[str, Any]]:
     """Deterministically window large build logs (head + diagnostics + tail) within wire budget."""
@@ -1001,7 +1001,7 @@ def _autopsy_build_python_ir(ir: dict[str, Any]) -> dict[str, Any]:
         max_log_bytes = (
             raw_max
             if isinstance(raw_max, int) and not isinstance(raw_max, bool)
-            else MAX_ARCHIVE_BYTES
+            else MAX_LOG_BYTES
         )
         raw_wb = ir.get("wire_budget_bytes")
         wire_budget = (
@@ -1216,11 +1216,11 @@ def _extract_autopsy_metadata(
 
 @invariant_contract(
     "log_bytes <= 67108864 and max_conjunction_arity <= 3 and vipaksa_overlap == 0",
-    max_bytes=MAX_ARCHIVE_BYTES,
+    max_bytes=MAX_LOG_BYTES,
 )
 @rule_contract(
     "WHITE iff indegree_zero_roots_nonempty and unique_trairupya_proven else BLACK(probe_cell)",
-    max_bytes=MAX_ARCHIVE_BYTES,
+    max_bytes=MAX_LOG_BYTES,
 )
 def autopsy_build(
     log_or_payload: str | Path | dict[str, Any],
@@ -1228,7 +1228,7 @@ def autopsy_build(
     matrix_cells: list[dict[str, Any]] | None = None,
     events: list[dict[str, Any]] | None = None,
     build_succeeded: bool = False,
-    max_log_bytes: int = MAX_ARCHIVE_BYTES,
+    max_log_bytes: int = MAX_LOG_BYTES,
     use_rust: bool = True,
 ) -> dict[str, Any]:
     """Isolate in-degree-0 build root errors and Dharmakirti Trairupya matrix causes."""

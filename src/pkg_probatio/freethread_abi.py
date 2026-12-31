@@ -33,6 +33,7 @@ from pkg_probatio.payload_closure import (
     MAX_TRUSTED_ARCHIVE_BYTES,
     _ArchiveEscapeError,
     _DecompressionBombError,
+    _format_bomb_hint_py,
     _is_bad_path_or_link_py,
     _load_archive_bundle,
     _open_regular_file_bytes,
@@ -273,6 +274,21 @@ def _is_abi3_path(low: str) -> bool:
     return any(tok in low for tok in (".abi3.so", ".abi3.pyd", ".abi3.dylib", ".abi3-"))
 
 
+def _is_compiled_extension_member(low_path: str) -> bool:
+    return low_path.endswith((".so", ".pyd", ".dll", ".dylib")) or ".so." in low_path
+
+
+def _extract_dep_pkg_name_ft(spec: str) -> str:
+    s = spec.strip()
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1]
+    tok = s.split()[0] if s.split() else ""
+    for sep in ("<", ">", "=", "!", "~"):
+        if sep in tok:
+            tok = tok.split(sep, 1)[0]
+    return tok.strip().lower()
+
+
 def _resolve_target_abi(
     req_abi: str,
     conda_build: str,
@@ -284,16 +300,15 @@ def _resolve_target_abi(
         is_ft, minor = _parse_abi_spec(norm_req)
         return norm_req, is_ft, minor
 
-    # 1. Inspect Conda metadata if present.
-    if conda_build:
-        tag = _find_py_build_tag(conda_build)
-        if tag is not None:
-            minor, is_ft = tag
-            abi = f"cp3{minor}t" if is_ft else f"cp3{minor}"
-            return abi, is_ft, minor
+    build_tag = _find_py_build_tag(conda_build) if conda_build else None
+    build_minor = build_tag[0] if build_tag is not None else None
+    build_has_t = build_tag[1] if build_tag is not None else False
+
+    # 1. Inspect Conda depends first (python-freethreading / python_abi / explicit python pin).
     for dep in conda_depends:
+        pkg_name = _extract_dep_pkg_name_ft(dep)
         low = dep.lower()
-        if "python-freethreading" in low:
+        if "python-freethreading" in low or "freethreading" in pkg_name:
             pos = low.find("3.")
             if pos >= 0:
                 rest = low[pos + 2 :]
@@ -303,13 +318,26 @@ def _resolve_target_abi(
                 if d_end > 0:
                     minor = rest[:d_end]
                     return f"cp3{minor}t", True, minor
+            if build_minor is not None:
+                return f"cp3{build_minor}t", True, build_minor
             return "cp313t", True, None
-        if low.startswith("python_abi"):
+        if pkg_name == "python_abi":
             tag = _find_py_build_tag(low)
             if tag is not None:
                 minor, is_ft = tag
                 abi = f"cp3{minor}t" if is_ft else f"cp3{minor}"
                 return abi, is_ft, minor
+        if pkg_name == "python":
+            parts = low.split()
+            if len(parts) >= 3:
+                tag = _find_py_build_tag(parts[2])
+                if tag is not None:
+                    minor, is_ft = tag
+                    abi = f"cp3{minor}t" if is_ft else f"cp3{minor}"
+                    return abi, is_ft, minor
+
+    if build_minor is not None and build_has_t:
+        return f"cp3{build_minor}t", True, build_minor
 
     # 2. Inspect sorted member paths (prefer free-threaded indicator first).
     sorted_paths = sorted(_strip_dot_slash(m.path) for m in members)
@@ -317,27 +345,34 @@ def _resolve_target_abi(
         sp = _parse_site_pkg_dir(p)
         if sp is not None and sp[1]:
             return f"cp3{sp[0]}t", True, sp[0]
-        et = _find_ext_tag(p, ".cpython-3")
-        if et is not None and et[1]:
-            return f"cp3{et[0]}t", True, et[0]
-        if p.lower().endswith(".pyd"):
-            pt = _find_ext_tag(p, ".cp3")
-            if pt is not None and pt[1]:
-                return f"cp3{pt[0]}t", True, pt[0]
-        if _is_abi3t_path(p.lower()):
-            return "abi3t", True, None
+        low = p.lower()
+        if _is_compiled_extension_member(low):
+            et = _find_ext_tag(p, ".cpython-3")
+            if et is not None and et[1]:
+                return f"cp3{et[0]}t", True, et[0]
+            if low.endswith(".pyd"):
+                pt = _find_ext_tag(p, ".cp3")
+                if pt is not None and pt[1]:
+                    return f"cp3{pt[0]}t", True, pt[0]
+            if _is_abi3t_path(low):
+                return "abi3t", True, None
 
     for p in sorted_paths:
         sp = _parse_site_pkg_dir(p)
         if sp is not None and not sp[1]:
             return f"cp3{sp[0]}", False, sp[0]
-        et = _find_ext_tag(p, ".cpython-3")
-        if et is not None and not et[1]:
-            return f"cp3{et[0]}", False, et[0]
-        if p.lower().endswith(".pyd"):
-            pt = _find_ext_tag(p, ".cp3")
-            if pt is not None and not pt[1]:
-                return f"cp3{pt[0]}", False, pt[0]
+        low = p.lower()
+        if _is_compiled_extension_member(low):
+            et = _find_ext_tag(p, ".cpython-3")
+            if et is not None and not et[1]:
+                return f"cp3{et[0]}", False, et[0]
+            if low.endswith(".pyd"):
+                pt = _find_ext_tag(p, ".cp3")
+                if pt is not None and not pt[1]:
+                    return f"cp3{pt[0]}", False, pt[0]
+
+    if build_minor is not None:
+        return f"cp3{build_minor}", False, build_minor
 
     return "auto", False, None
 
@@ -1543,31 +1578,10 @@ def _prove_freethread_resolved(
                             "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
                         }
                     )
-            et = _find_ext_tag(norm, ".cpython-3")
-            if et is not None:
-                obs_minor, obs_t = et
-                if not obs_t:
-                    hazards.append(
-                        {
-                            "detail": "gil_extension_tag_in_freethread_package",
-                            "line": 0,
-                            "member": m.path,
-                            "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
-                        }
-                    )
-                elif expected_minor is not None and obs_minor != expected_minor:
-                    hazards.append(
-                        {
-                            "detail": "extension_minor_version_mismatch",
-                            "line": 0,
-                            "member": m.path,
-                            "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
-                        }
-                    )
-            if low.endswith(".pyd"):
-                pt = _find_ext_tag(norm, ".cp3")
-                if pt is not None:
-                    obs_minor, obs_t = pt
+            if _is_compiled_extension_member(low):
+                et = _find_ext_tag(norm, ".cpython-3")
+                if et is not None:
+                    obs_minor, obs_t = et
                     if not obs_t:
                         hazards.append(
                             {
@@ -1586,25 +1600,47 @@ def _prove_freethread_resolved(
                                 "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
                             }
                         )
-            if _is_abi3t_path(low):
-                if not allow_pep803_abi3t:
+                if low.endswith(".pyd"):
+                    pt = _find_ext_tag(norm, ".cp3")
+                    if pt is not None:
+                        obs_minor, obs_t = pt
+                        if not obs_t:
+                            hazards.append(
+                                {
+                                    "detail": "gil_extension_tag_in_freethread_package",
+                                    "line": 0,
+                                    "member": m.path,
+                                    "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
+                                }
+                            )
+                        elif expected_minor is not None and obs_minor != expected_minor:
+                            hazards.append(
+                                {
+                                    "detail": "extension_minor_version_mismatch",
+                                    "line": 0,
+                                    "member": m.path,
+                                    "reason_code": "BLACK_FREETHREAD_LAYOUT_MISMATCH",
+                                }
+                            )
+                if _is_abi3t_path(low):
+                    if not allow_pep803_abi3t:
+                        hazards.append(
+                            {
+                                "detail": "pep803_abi3t_requires_allow_pep803_abi3t",
+                                "line": 0,
+                                "member": m.path,
+                                "reason_code": "BLACK_FREETHREAD_ABI3_INCOMPATIBLE",
+                            }
+                        )
+                elif _is_abi3_path(low):
                     hazards.append(
                         {
-                            "detail": "pep803_abi3t_requires_allow_pep803_abi3t",
+                            "detail": "abi3_incompatible_with_freethreaded_python",
                             "line": 0,
                             "member": m.path,
                             "reason_code": "BLACK_FREETHREAD_ABI3_INCOMPATIBLE",
                         }
                     )
-            elif _is_abi3_path(low):
-                hazards.append(
-                    {
-                        "detail": "abi3_incompatible_with_freethreaded_python",
-                        "line": 0,
-                        "member": m.path,
-                        "reason_code": "BLACK_FREETHREAD_ABI3_INCOMPATIBLE",
-                    }
-                )
 
         # Plane 2 & 3: Binary C-extension GIL slot, legacy GIL API, and borrowed-ref check.
         if (
@@ -1729,6 +1765,8 @@ def _python_prove_freethread(ir: dict[str, Any]) -> dict[str, Any]:
 
     raw_members = ir.get("members", [])
     if isinstance(raw_members, list) and len(raw_members) > MAX_ARCHIVE_MEMBERS:
+        raw_max = int(ir.get("max_archive_bytes", MAX_ARCHIVE_BYTES))
+        max_arc = max(1, min(raw_max, MAX_TRUSTED_ARCHIVE_BYTES))
         return _make_ft_resp(
             artifact_sha256=artifact_sha256,
             input_sha256=_compute_ft_pre_ir_sha(
@@ -1740,7 +1778,11 @@ def _python_prove_freethread(ir: dict[str, Any]) -> dict[str, Any]:
             verdict="BLACK",
             reason_code="BLACK_DECOMPRESSION_BOMB",
             hazards=[],
-            witness={"detail": "archive_expansion_limit_exceeded"},
+            witness={
+                "detail": "archive_expansion_limit_exceeded",
+                "hint": _format_bomb_hint_py(max_arc),
+                "max_archive_bytes": max_arc,
+            },
         )
 
     try:
@@ -1896,7 +1938,11 @@ def _prove_freethread_archive(
             verdict="BLACK",
             reason_code="BLACK_DECOMPRESSION_BOMB",
             hazards=[],
-            witness={"detail": str(exc)},
+            witness={
+                "detail": str(exc),
+                "hint": _format_bomb_hint_py(max_archive_bytes),
+                "max_archive_bytes": max_archive_bytes,
+            },
         )
     except _ArchiveEscapeError as exc:
         return _make_ft_resp(

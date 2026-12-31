@@ -3,8 +3,8 @@
 Measures end-to-end latency (median ms, p95 ms), throughput (MB/s or ops/s), and speedup
 ratios between Pure Safe Rust (`#![forbid(unsafe_code)]`, persistent `--worker-loop` IPC,
 direct native archive/log loading) and the 1:1 `--no-rust` pure-Python fallback across all
-six verification workloads, while asserting 100% bit-for-bit output and receipt parity on
-every workload.
+15 static verification provers (16 workloads), while asserting 100% bit-for-bit output and
+`receipt_sha256` parity on every workload.
 
 Usage:
     python3 benchmarks/bench_rust_vs_python.py
@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import importlib
@@ -523,7 +524,7 @@ def _build_recipe_batch(count: int) -> list[dict[str, Any]]:
                     "requirements": {
                         "host": ["python >=3.14,<3.15", "numpy >=2.3,<2.4"],
                         "run": ["python >=3.14,<3.15", "numpy >=2.3,<3.0"],
-                        "run_constrained": ["scipy >=1.14,<2.0"],
+                        "run_constrained": ["fastmath >=1.14,<2.0"],
                     },
                 },
             ],
@@ -543,8 +544,8 @@ def _build_recipe_batch(count: int) -> list[dict[str, Any]]:
             "version": "1.1.0",
             "requirements": {
                 "host": ["python >=3.12,<3.15"],
-                "run": ["python >=3.12,<3.15", "scipy >=1.14,<2.0"],
-                "run_constrained": ["scipy <1.12"],
+                "run": ["python >=3.12,<3.15", "fastmath >=1.14,<2.0"],
+                "run_constrained": ["fastmath <1.12"],
             },
         },
         {
@@ -925,7 +926,7 @@ outputs:
         - {{ pin_compatible('numpy') }}
         - {{ pin_subpackage('fastcore-lib', exact=True) }}
       run_constrained:
-        - scipy >=1.14,<2.0
+        - fastmath >=1.14,<2.0
 """
     recipe_dir = tmp_dir / "render_recipe"
     recipe_dir.mkdir(exist_ok=True)
@@ -1030,7 +1031,7 @@ def _bench_wave_pinch(*, quick: bool) -> dict[str, Any]:
                 "run_exports": [{"pkg": pkg, "min_ver": "1.4.0", "max_ver": "2.0.0"}],
             }
         )
-    # Subsequent layers: diamond dependencies with transitive strong/weak run_exports + cp314 pairs.
+    # Subsequent layers: multi-edge dependencies with transitive run_exports + cp314 pairs.
     for layer in range(1, layers):
         for j in range(layer_width):
             p1 = f"layer{layer - 1}_pkg_{j:02d}" if layer > 1 else f"base_lib_{j:02d}"
@@ -1183,6 +1184,340 @@ def _bench_quotient_bisect(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
     }
 
 
+def _write_tgz(path: Path, entries: list[dict[str, Any]]) -> None:
+    raw_tar = _tar_bytes(entries)
+    with gzip.GzipFile(filename="", mode="wb", mtime=0, fileobj=path.open("wb")) as gz:
+        gz.write(raw_tar)
+
+
+def _record_line(member: str, data: bytes) -> str:
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+    return f"{member},sha256={digest},{len(data)}"
+
+
+def _bench_pair_ops(
+    wid: str,
+    label: str,
+    fn_rust: Callable[[], dict[str, Any]],
+    fn_py: Callable[[], dict[str, Any]],
+    *,
+    expected_reason: str,
+    iters: int,
+) -> dict[str, Any]:
+    rust_res, rust_stats = _time_fn(fn_rust, warmup=1, iters=iters)
+    py_res, py_stats = _time_fn(fn_py, warmup=1, iters=iters)
+    assert rust_res == py_res, f"{wid} Rust vs Python parity mismatch"
+    assert rust_res["receipt_sha256"] == py_res["receipt_sha256"], f"{wid} receipt mismatch"
+    assert rust_res["verdict"] == "WHITE", f"{wid} unexpected verdict: {rust_res}"
+    assert rust_res["reason_code"] == expected_reason, f"{wid} unexpected reason: {rust_res}"
+    rust_ops = round(1000.0 / max(rust_stats["median_ms"], 1e-6), 1)
+    py_ops = round(1000.0 / max(py_stats["median_ms"], 1e-6), 1)
+    return {
+        "id": wid,
+        "label": label,
+        "parity_verified": True,
+        "receipt_sha256_prefix": rust_res["receipt_sha256"][:16],
+        "rust": {**rust_stats, "throughput_ops_s": rust_ops},
+        "python": {**py_stats, "throughput_ops_s": py_ops},
+        "speedup_vs_python": round(py_stats["median_ms"] / max(rust_stats["median_ms"], 1e-6), 2),
+    }
+
+
+def _bench_dlopen_lattice(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 9: Dynamic-loader & RPATH-lattice closure (prove_dlopen)."""
+    from pkg_probatio import prove_dlopen
+
+    iters = 3 if quick else 8
+    lib_elf = _build_minimal_elf64(soname="libplugin.so.1", needed=("libc.so.6",))
+    ext_elf = _build_minimal_elf64(
+        needed=("libplugin.so.1", "libc.so.6"), runpath="$ORIGIN/../../lib"
+    )
+    py_loader = (
+        b"import ctypes\n"
+        b"LIB_NAME = 'libplugin.so.1'\n"
+        b"def load_plugin():\n"
+        b"    return ctypes.CDLL(LIB_NAME)\n"
+    )
+    tgz_path = tmp_dir / "dlopen_bench.tar.gz"
+    _write_tgz(
+        tgz_path,
+        [
+            {"path": "lib/libplugin.so.1", "mode": 0o755, "data": lib_elf},
+            {"path": "lib/python3.14/site-packages/demo/_ext.so", "mode": 0o755, "data": ext_elf},
+            {
+                "path": "lib/python3.14/site-packages/demo/loader.py",
+                "mode": 0o644,
+                "data": py_loader,
+            },
+        ],
+    )
+    return _bench_pair_ops(
+        "09_dlopen_lattice_closure",
+        "Dynamic-Loader & RPATH-Lattice Closure (prove_dlopen)",
+        lambda: prove_dlopen(tgz_path, use_rust=True),
+        lambda: prove_dlopen(tgz_path, use_rust=False),
+        expected_reason="WHITE_DLOPEN_CLOSED",
+        iters=iters,
+    )
+
+
+def _bench_freethread_abi(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 10: Free-threaded cp314t ABI & lock-order safety (prove_freethread)."""
+    from pkg_probatio import prove_freethread
+
+    iters = 3 if quick else 8
+    mod_count = 10 if quick else 40
+    entries: list[dict[str, Any]] = [
+        {
+            "path": "info/index.json",
+            "mode": 0o644,
+            "data": json.dumps({"name": "ftdemo", "version": "1.0.0"}).encode(),
+        }
+    ]
+    for idx in range(mod_count):
+        code = (
+            f"import threading\n"
+            f"_LOCK_{idx} = threading.Lock()\n"
+            f"def compute_{idx}(val: int) -> int:\n"
+            f"    with _LOCK_{idx}:\n"
+            f"        return val * 2 + {idx}\n"
+        ).encode()
+        entries.append(
+            {
+                "path": f"lib/python3.14t/site-packages/ftdemo/mod_{idx:02d}.py",
+                "mode": 0o644,
+                "data": code,
+            }
+        )
+    tgz_path = tmp_dir / "freethread_bench.tar.gz"
+    _write_tgz(tgz_path, entries)
+    return _bench_pair_ops(
+        "10_freethread_abi_safety",
+        f"Free-Threaded cp314t ABI ({mod_count} modules, prove_freethread)",
+        lambda: prove_freethread(tgz_path, target_abi="cp314t", use_rust=True),
+        lambda: prove_freethread(tgz_path, target_abi="cp314t", use_rust=False),
+        expected_reason="WHITE_FREETHREAD_SAFE",
+        iters=iters,
+    )
+
+
+def _bench_script_hermeticity(*, quick: bool) -> dict[str, Any]:
+    """Workload 11: 5-plane build-script hermeticity (prove_script)."""
+    from pkg_probatio import prove_script
+
+    iters = 4 if quick else 10
+    repeats = 20 if quick else 100
+    body_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'cmake -S "$SRC_DIR" -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$PREFIX"',
+        'cmake --build build --parallel "${CPU_COUNT}"',
+    ]
+    for idx in range(repeats):
+        body_lines.append(f'install -m 0644 "include/mod_{idx:03d}.h" "$PREFIX/include/"')
+    body_lines.append('cmake --install build --prefix "$PREFIX"')
+    script_text = "\n".join(body_lines) + "\n"
+    return _bench_pair_ops(
+        "11_script_hermeticity",
+        f"5-Plane Build-Script Hermeticity ({len(body_lines)} lines)",
+        lambda: prove_script(script_text, dialect="posix", use_rust=True),
+        lambda: prove_script(script_text, dialect="posix", use_rust=False),
+        expected_reason="WHITE_SCRIPT_HERMETIC",
+        iters=iters,
+    )
+
+
+def _bench_sysroot_floor(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 12: Binary sysroot floor & stack safety (prove_sysroot)."""
+    from pkg_probatio import prove_sysroot
+
+    iters = 3 if quick else 8
+    lib_elf = _build_minimal_elf64(soname="libcore.so.1", needed=("libc.so.6", "libm.so.6"))
+    ext_elf = _build_minimal_elf64(needed=("libcore.so.1", "libc.so.6"), runpath="$ORIGIN/..")
+    tgz_path = tmp_dir / "sysroot_bench.tar.gz"
+    _write_tgz(
+        tgz_path,
+        [
+            {"path": "lib/libcore.so.1", "mode": 0o755, "data": lib_elf},
+            {"path": "lib/python3.14/site-packages/demo/_core.so", "mode": 0o755, "data": ext_elf},
+        ],
+    )
+    return _bench_pair_ops(
+        "12_sysroot_floor",
+        "Binary Sysroot Floor & Arch Alignment (prove_sysroot)",
+        lambda: prove_sysroot(
+            tgz_path, declared_glibc="2.17", target_subdir="linux-64", use_rust=True
+        ),
+        lambda: prove_sysroot(
+            tgz_path, declared_glibc="2.17", target_subdir="linux-64", use_rust=False
+        ),
+        expected_reason="WHITE_SYSROOT_FLOOR_VERIFIED",
+        iters=iters,
+    )
+
+
+def _bench_pip_bridge(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 13: Conda-Pip RECORD & entry-point bridge (prove_pip_bridge)."""
+    from pkg_probatio import prove_pip_bridge
+
+    iters = 3 if quick else 8
+    mod_count = 8 if quick else 32
+    meta = b"Metadata-Version: 2.1\nName: bridgedemo\nVersion: 1.0.0\nRequires-Dist: zlib\n"
+    wheel = b"Wheel-Version: 1.0\nGenerator: pip\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    ep = b"[console_scripts]\nbridge-cli = bridgedemo.mod_00:main\n"
+    idx = json.dumps(
+        {"name": "bridgedemo", "version": "1.0.0", "depends": ["python >=3.10", "zlib"]}
+    ).encode()
+
+    entries: list[dict[str, Any]] = [{"path": "info/index.json", "mode": 0o644, "data": idx}]
+    rec_lines: list[str] = []
+    sp = "lib/python3.14/site-packages"
+    for idx_m in range(mod_count):
+        py_data = f"def main() -> int:\n    return {idx_m}\n".encode()
+        rel = f"bridgedemo/mod_{idx_m:02d}.py"
+        entries.append({"path": f"{sp}/{rel}", "mode": 0o644, "data": py_data})
+        rec_lines.append(_record_line(rel, py_data))
+
+    for rel, blob in (
+        ("bridgedemo-1.0.0.dist-info/METADATA", meta),
+        ("bridgedemo-1.0.0.dist-info/WHEEL", wheel),
+        ("bridgedemo-1.0.0.dist-info/entry_points.txt", ep),
+    ):
+        entries.append({"path": f"{sp}/{rel}", "mode": 0o644, "data": blob})
+        rec_lines.append(_record_line(rel, blob))
+    rec_lines.append("bridgedemo-1.0.0.dist-info/RECORD,,")
+    entries.append(
+        {
+            "path": f"{sp}/bridgedemo-1.0.0.dist-info/RECORD",
+            "mode": 0o644,
+            "data": ("\n".join(rec_lines) + "\n").encode(),
+        }
+    )
+
+    tgz_path = tmp_dir / "pip_bridge_bench.tar.gz"
+    _write_tgz(tgz_path, entries)
+    return _bench_pair_ops(
+        "13_pip_bridge",
+        f"Conda-Pip Bridge & RECORD ({mod_count} modules, prove_pip_bridge)",
+        lambda: prove_pip_bridge(tgz_path, python_min="3.10", use_rust=True),
+        lambda: prove_pip_bridge(tgz_path, python_min="3.10", use_rust=False),
+        expected_reason="WHITE_PIP_BRIDGE_VERIFIED",
+        iters=iters,
+    )
+
+
+def _bench_recipe_v1(*, quick: bool) -> dict[str, Any]:
+    """Workload 14: CEP-13 recipe.yaml (v1) CFEP-25 & Galois parity (prove_recipe_v1)."""
+    from pkg_probatio import prove_recipe_v1
+
+    iters = 4 if quick else 10
+    v1_yaml = """schema_version: 1
+context:
+  name: v1demo
+  version: "2.1.0"
+package:
+  name: ${{ name }}
+  version: ${{ version }}
+requirements:
+  build:
+    - ${{ compiler('c') }}
+    - ${{ stdlib('c') }}
+  host:
+    - python >=3.10,<3.15
+    - zlib >=1.2,<2.0
+  run:
+    - python >=3.10,<3.15
+    - zlib >=1.2,<2.0
+"""
+    return _bench_pair_ops(
+        "14_recipe_v1_parity",
+        "CEP-13 recipe.yaml (v1) & CFEP-25 Parity (prove_recipe_v1)",
+        lambda: prove_recipe_v1(v1_yaml, platforms=["linux-64", "osx-arm64"], use_rust=True),
+        lambda: prove_recipe_v1(v1_yaml, platforms=["linux-64", "osx-arm64"], use_rust=False),
+        expected_reason="WHITE_RECIPE_V1_VERIFIED",
+        iters=iters,
+    )
+
+
+def _bench_split_clobber(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 15: Split-output clobber & symlink closure (prove_clobber)."""
+    from pkg_probatio import prove_clobber
+
+    iters = 3 if quick else 8
+    file_count = 16 if quick else 64
+    arc_a = tmp_dir / "split_lib.tar.gz"
+    arc_b = tmp_dir / "split_dev.tar.gz"
+    _write_tgz(
+        arc_a,
+        [
+            {"path": f"lib/libdemo_{i:02d}.so", "mode": 0o755, "data": b"ELF_STUB"}
+            for i in range(file_count)
+        ],
+    )
+    _write_tgz(
+        arc_b,
+        [
+            {"path": f"include/demo_{i:02d}.h", "mode": 0o644, "data": b"#pragma once\n"}
+            for i in range(file_count)
+        ],
+    )
+    return _bench_pair_ops(
+        "15_split_clobber",
+        f"Split-Output Clobber ({file_count * 2} files, prove_clobber)",
+        lambda: prove_clobber([arc_a, arc_b], use_rust=True),
+        lambda: prove_clobber([arc_a, arc_b], use_rust=False),
+        expected_reason="WHITE_SPLIT_PARTITION_DISJOINT",
+        iters=iters,
+    )
+
+
+def _bench_provenance_audit(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
+    """Workload 16: Zero-fuzz patch & license provenance audit (prove_provenance)."""
+    from pkg_probatio import prove_provenance
+
+    iters = 3 if quick else 8
+    repo_license = Path(__file__).resolve().parent.parent / "LICENSE"
+    license_text = repo_license.read_bytes()
+    src_line = "int demo_value(void) { return 42; }\n"
+    patch_text = (
+        "--- a/src/demo.c\n"
+        "+++ b/src/demo.c\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-int demo_value(void) { return 42; }\n"
+        "+int demo_value(void) { return 43; }\n"
+    )
+    tgz_path = tmp_dir / "provenance_bench.tar.gz"
+    _write_tgz(
+        tgz_path,
+        [
+            {"path": "info/licenses/LICENSE", "mode": 0o644, "data": license_text},
+            {"path": "lib/libdemo.so.1", "mode": 0o755, "data": b"SHARED_OBJ_STUB"},
+        ],
+    )
+    return _bench_pair_ops(
+        "16_provenance_audit",
+        "Zero-Fuzz Patch & License Provenance (prove_provenance)",
+        lambda: prove_provenance(
+            tgz_path,
+            declared_license="Apache-2.0",
+            patches={"0001-fix.patch": patch_text},
+            source_files={"src/demo.c": src_line},
+            disk_patch_names=["0001-fix.patch"],
+            use_rust=True,
+        ),
+        lambda: prove_provenance(
+            tgz_path,
+            declared_license="Apache-2.0",
+            patches={"0001-fix.patch": patch_text},
+            source_files={"src/demo.c": src_line},
+            disk_patch_names=["0001-fix.patch"],
+            use_rust=False,
+        ),
+        expected_reason="WHITE_PROVENANCE_VERIFIED",
+        iters=iters,
+    )
+
+
 def _print_human_report(report: dict[str, Any]) -> None:
     env = report["environment"]
     print(
@@ -1277,6 +1612,14 @@ def main(argv: list[str] | None = None) -> int:
             _bench_conda_recipe_rendering(tmp_dir, quick=args.quick),
             _bench_wave_pinch(quick=args.quick),
             _bench_quotient_bisect(tmp_dir, quick=args.quick),
+            _bench_dlopen_lattice(tmp_dir, quick=args.quick),
+            _bench_freethread_abi(tmp_dir, quick=args.quick),
+            _bench_script_hermeticity(quick=args.quick),
+            _bench_sysroot_floor(tmp_dir, quick=args.quick),
+            _bench_pip_bridge(tmp_dir, quick=args.quick),
+            _bench_recipe_v1(quick=args.quick),
+            _bench_split_clobber(tmp_dir, quick=args.quick),
+            _bench_provenance_audit(tmp_dir, quick=args.quick),
         ]
 
     close_persistent_worker()

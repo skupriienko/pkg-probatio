@@ -1,6 +1,6 @@
 [package]
 name = "pkg-probatio-worker"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Serhii Kupriienko <61395455+skupriienko@users.noreply.github.com>"]

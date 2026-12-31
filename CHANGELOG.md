@@ -4,6 +4,18 @@ All notable changes to `pkg-probatio` appear in this document.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Five new static verification engines (15 total, 100% Python <-> Pure Safe Rust parity)**:
+  - **Binary Sysroot Floor & Stack Safety (`pkg_probatio.sysroot_floor`, `rust/src/sysroot_floor.rs`)**: `prove_sysroot` verifies ELF glibc/CXXABI symbol floors (`BLACK_GLIBC_FLOOR_EXCEEDED`, `BLACK_CXXABI_FLOOR_EXCEEDED`), Mach-O `LC_BUILD_VERSION` macOS SDK floors (`BLACK_OSX_SDK_FLOOR_EXCEEDED`), CUDA SM arch floors (`BLACK_CUDA_ARCH_FLOOR_MISMATCH`), `target_subdir` architecture alignment (`BLACK_SUBDIR_ARCH_MISMATCH`), and non-executable `PT_GNU_STACK` (`BLACK_EXECUTABLE_STACK`).
+  - **Conda-Pip Metadata Bridge (`pkg_probatio.pip_bridge`, `rust/src/pip_bridge.rs`)**: `prove_pip_bridge` audits `.dist-info/RECORD` SHA-256 digests (`BLACK_RECORD_DIGEST_MISMATCH`), `METADATA`/`WHEEL` completeness (`BLACK_ORPHAN_DIST_INFO`), `entry_points.txt` closure (`BLACK_BROKEN_ENTRY_POINT`), `Requires-Dist` vs Conda `depends` (`BLACK_PIP_CONDA_DEP_MISMATCH`), `noarch` wheel tags (`BLACK_NOARCH_WHEEL_TAG`), and CFEP-25 `python_min` alignment (`BLACK_CFEP25_PYTHON_MIN_MISMATCH`).
+  - **CEP-13 `recipe.yaml` (v1) & CFEP-25 Parity (`pkg_probatio.recipe_v1_parity`, `rust/src/recipe_v1_parity.rs`)**: `prove_recipe_v1` parses CEP-13 `recipe.yaml` (`context`, `${{ ... }}`, `if/then/else`), validates schema and context totality (`BLACK_RECIPE_V1_SCHEMA_INVALID`, `BLACK_RECIPE_V1_UNDEFINED_CONTEXT`), enforces CFEP-25 (`BLACK_RECIPE_V1_CFEP25_VIOLATION`), checks Galois SAT (`BLACK_RECIPE_V1_UNSAT_CONSTRAINTS`), and proves v0 `meta.yaml` <-> v1 parity (`BLACK_RECIPE_V1_MIGRATION_DRIFT`).
+  - **Split-Output Clobber & Symlink Closure (`pkg_probatio.split_clobber`, `rust/src/split_clobber.rs`)**: `prove_clobber` proves multi-output package partition disjointness (`BLACK_PATH_CLOBBER`), case-fold collision freedom (`BLACK_CASE_FOLD_CLOBBER`), prefix-file coverage (`BLACK_ORPHAN_PREFIX_FILES`), and split-output symlink closure (`BLACK_DANGLING_SPLIT_SYMLINK`).
+  - **Zero-Fuzz Patch & License Provenance (`pkg_probatio.provenance_audit`, `rust/src/provenance_audit.rs`)**: `prove_provenance` enforces archive safety, zero-fuzz unified diff patch anchoring (`BLACK_PATCH_FUZZ_OR_DRIFT`, `BLACK_PATCH_PATH_TRAVERSAL`, `BLACK_UNREFERENCED_PATCH`), license completeness and reciprocity (`BLACK_LICENSE_INCOMPLETE`, `BLACK_LICENSE_RECIPROCITY_CONFLICT`), and static-bundle attribution (`BLACK_UNATTRIBUTED_STATIC_BUNDLE`).
+- **Expanded 18-subcommand CLI & 17-tool MCP server**: Added `prove-sysroot`, `prove-pip-bridge`, `prove-recipe-v1`, `prove-clobber`, and `prove-provenance` CLI subcommands, and expanded `pkg-probatio-mcp` from 12 to 17 canonical JSON-RPC 2.0 tools (`pkg-probatio-mcp --self-test` verifies all 17 tools within 8,000 chars).
+- **16-workload Rust-vs-Python benchmark suite (`benchmarks/bench_rust_vs_python.py`)**: Extended the benchmark suite to cover all 15 static provers with `receipt_sha256` parity assertions (`19.85x` on 4 MiB log autopsy, `1,640.70x` on `native_zero_dep` vs `conda_build.api.render`, `3.41x` on `prove_freethread`, `2.49x` on `prove_clobber`, `2.23x` on `prove_pip_bridge`, `1.78x` on `prove_script`, `1.68x` on `prove_dlopen`, `1.54x` on `prove_sysroot`, `1.14x` on `prove_provenance` in `--quick` mode).
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

@@ -1,4 +1,4 @@
-"""Stdio JSON-RPC 2.0 MCP server for pkg-probatio (12 tools, <= 4 MiB guard, <= 8,000 chars)."""
+"""Stdio JSON-RPC 2.0 MCP server for pkg-probatio (17 tools, <= 4 MiB guard, <= 8,000 chars)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pkg_probatio.build_autopsy import autopsy_build
 from pkg_probatio.contracts import (
     MAX_ARCHIVE_BYTES,
     MAX_EXPANSION_RATIO,
+    MAX_LOG_BYTES,
     MAX_STDIN_BYTES,
     MAX_WIRE_CHARS,
     check_payload_size,
@@ -23,9 +24,12 @@ from pkg_probatio.contracts import (
 from pkg_probatio.dlopen_lattice import prove_dlopen
 from pkg_probatio.freethread_abi import prove_freethread
 from pkg_probatio.payload_closure import prove_payload
+from pkg_probatio.pip_bridge import prove_pip_bridge
 from pkg_probatio.pipeline import certify_lifecycle
+from pkg_probatio.provenance_audit import prove_provenance
 from pkg_probatio.quotient_bisect import bisect_builds
 from pkg_probatio.recipe_galois import prove_recipe
+from pkg_probatio.recipe_v1_parity import prove_recipe_v1
 from pkg_probatio.release_notary import (
     build_stage_chain,
     key_fingerprint,
@@ -35,6 +39,8 @@ from pkg_probatio.release_notary import (
 from pkg_probatio.revdep_regress import prove_revdep
 from pkg_probatio.rust_bridge import doctor_status
 from pkg_probatio.script_hermetic import prove_script
+from pkg_probatio.split_clobber import prove_clobber
+from pkg_probatio.sysroot_floor import prove_sysroot
 from pkg_probatio.wave_pinch import prove_waves
 
 TOOLS: list[dict[str, Any]] = [
@@ -152,6 +158,7 @@ TOOLS: list[dict[str, Any]] = [
                 "declared_run_exports": {"type": "array", "items": {"type": "string"}},
                 "dlopen_allowlist": {"type": "array", "items": {"type": "string"}},
                 "allow_top_patterns": {"type": "array", "items": {"type": "string"}},
+                "exclude_tests": {"type": "boolean"},
                 "max_archive_bytes": {"type": "integer"},
                 "max_expansion_ratio": {"type": "integer"},
                 "use_rust": {"type": "boolean"},
@@ -231,6 +238,78 @@ TOOLS: list[dict[str, Any]] = [
                 "ignore_code_signatures": {"type": "boolean"},
                 "max_archive_bytes": {"type": "integer"},
                 "max_expansion_ratio": {"type": "integer"},
+                "use_rust": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pkg_probatio_prove_sysroot",
+        "description": "Prove binary sysroot floors, arch alignment, and stack safety.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "archive_path": {"type": "string"},
+                "payload": {"type": "object"},
+                "declared_glibc": {"type": "string"},
+                "declared_osx": {"type": "string"},
+                "declared_cuda": {"type": "string"},
+                "target_subdir": {"type": "string"},
+                "use_rust": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pkg_probatio_prove_pip_bridge",
+        "description": "Prove Conda-Pip metadata bridge, RECORD integrity, and CFEP-25.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "archive_path": {"type": "string"},
+                "payload": {"type": "object"},
+                "python_min": {"type": "string"},
+                "strict_record": {"type": "boolean"},
+                "use_rust": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pkg_probatio_prove_recipe_v1",
+        "description": "Prove CEP-13 recipe.yaml CFEP-25, Galois SAT, and v0<->v1 parity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipe_yaml": {"type": "string"},
+                "recipe_path": {"type": "string"},
+                "manifest": {"type": "object"},
+                "legacy_meta_yaml": {"type": "string"},
+                "platforms": {"type": "array", "items": {"type": "string"}},
+                "use_rust": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pkg_probatio_prove_clobber",
+        "description": "Prove split-output disjointness, prefix coverage, and symlinks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "outputs": {"type": "array", "items": {"type": "string"}},
+                "manifest": {"type": "object"},
+                "prefix_files": {"type": "array", "items": {"type": "string"}},
+                "ignore_globs": {"type": "array", "items": {"type": "string"}},
+                "use_rust": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pkg_probatio_prove_provenance",
+        "description": "Prove archive safety, zero-fuzz patch anchoring, and licenses.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "archive_path": {"type": "string"},
+                "manifest": {"type": "object"},
+                "declared_license": {"type": "string"},
                 "use_rust": {"type": "boolean"},
             },
         },
@@ -430,7 +509,7 @@ def _tool_autopsy_build(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
     events = [dict(e) for e in raw_events] if isinstance(raw_events, list) else None
     build_succeeded = bool(args.get("build_succeeded", False))
     raw_max = args.get("max_log_bytes")
-    max_log_bytes = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
+    max_log_bytes = int(raw_max) if raw_max is not None else MAX_LOG_BYTES
     if args.get("log_path") and not args.get("log_text"):
         source: str | Path = _confine_path(str(args["log_path"]))
     else:
@@ -492,6 +571,7 @@ def _tool_prove_dlopen(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
     allowlist = [str(x) for x in raw_allow] if isinstance(raw_allow, list) else None
     raw_top = args.get("allow_top_patterns")
     top_pats = [str(x) for x in raw_top] if isinstance(raw_top, list) else None
+    exclude_tests = bool(args.get("exclude_tests", False))
     raw_max = args.get("max_archive_bytes")
     max_arc = int(raw_max) if raw_max is not None else MAX_ARCHIVE_BYTES
     raw_rat = args.get("max_expansion_ratio")
@@ -508,6 +588,7 @@ def _tool_prove_dlopen(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
             declared_run_exports=exports,
             dlopen_allowlist=allowlist,
             allow_top_patterns=top_pats,
+            exclude_tests=exclude_tests,
             max_archive_bytes=max_arc,
             max_expansion_ratio=max_rat,
             use_rust=use_rust,
@@ -519,6 +600,7 @@ def _tool_prove_dlopen(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
         declared_run_exports=exports,
         dlopen_allowlist=allowlist,
         allow_top_patterns=top_pats,
+        exclude_tests=exclude_tests,
         max_archive_bytes=max_arc,
         max_expansion_ratio=max_rat,
         use_rust=use_rust,
@@ -709,7 +791,7 @@ def _tool_certify_lifecycle(args: dict[str, Any], use_rust: bool) -> dict[str, A
         if aut_copy.get("log_path"):
             aut_copy["log_path"] = str(_confine_path(str(aut_copy["log_path"])))
         bundle["autopsy"] = aut_copy
-    for opt_arc_key in ("dlopen", "freethread"):
+    for opt_arc_key in ("dlopen", "freethread", "sysroot", "pip_bridge", "provenance"):
         opt_val = bundle.get(opt_arc_key)
         if isinstance(opt_val, str):
             bundle[opt_arc_key] = str(_confine_path(opt_val))
@@ -720,6 +802,27 @@ def _tool_certify_lifecycle(args: dict[str, Any], use_rust: bool) -> dict[str, A
             if opt_copy.get("archive_path"):
                 opt_copy["archive_path"] = str(_confine_path(str(opt_copy["archive_path"])))
             bundle[opt_arc_key] = opt_copy
+    rv1 = bundle.get("recipe_v1")
+    if isinstance(rv1, str):
+        bundle["recipe_v1"] = _confine_optional_inline_path(rv1)
+    elif isinstance(rv1, dict):
+        rv1_copy = dict(rv1)
+        if isinstance(rv1_copy.get("recipe_yaml"), str):
+            rv1_copy["recipe_yaml"] = _confine_optional_inline_path(rv1_copy["recipe_yaml"])
+        bundle["recipe_v1"] = rv1_copy
+    clb = bundle.get("clobber")
+    if isinstance(clb, list):
+        bundle["clobber"] = [str(_confine_path(str(x))) for x in clb]
+    elif isinstance(clb, dict):
+        clb_copy = dict(clb)
+        if "arena_path" in clb_copy:
+            raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        if isinstance(clb_copy.get("outputs"), list):
+            clb_copy["outputs"] = [
+                str(_confine_path(str(x))) if isinstance(x, str) else x
+                for x in clb_copy["outputs"]
+            ]
+        bundle["clobber"] = clb_copy
     wav = bundle.get("waves")
     if isinstance(wav, str):
         bundle["waves"] = str(_confine_path(wav))
@@ -761,6 +864,131 @@ def _tool_certify_lifecycle(args: dict[str, Any], use_rust: bool) -> dict[str, A
     return certify_lifecycle(bundle, use_rust=use_rust)
 
 
+def _tool_prove_sysroot(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
+    if "arena_path" in args:
+        raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+    declared_glibc = str(args.get("declared_glibc") or "")
+    declared_osx = str(args.get("declared_osx") or "")
+    declared_cuda = str(args.get("declared_cuda") or "")
+    target_subdir = str(args.get("target_subdir") or "")
+    if "payload" in args and isinstance(args["payload"], dict):
+        payload_obj = dict(args["payload"])
+        if "arena_path" in payload_obj:
+            raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        if payload_obj.get("archive_path"):
+            payload_obj["archive_path"] = str(_confine_path(str(payload_obj["archive_path"])))
+        return prove_sysroot(
+            payload_obj,
+            declared_glibc=declared_glibc,
+            declared_osx=declared_osx,
+            declared_cuda=declared_cuda,
+            target_subdir=target_subdir,
+            use_rust=use_rust,
+        )
+    if not args.get("archive_path"):
+        raise ValueError("prove_sysroot requires 'payload' or 'archive_path'")
+    return prove_sysroot(
+        _confine_path(str(args["archive_path"])),
+        declared_glibc=declared_glibc,
+        declared_osx=declared_osx,
+        declared_cuda=declared_cuda,
+        target_subdir=target_subdir,
+        use_rust=use_rust,
+    )
+
+
+def _tool_prove_pip_bridge(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
+    if "arena_path" in args:
+        raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+    python_min = str(args.get("python_min") or "")
+    strict_record = bool(args.get("strict_record", True))
+    if "payload" in args and isinstance(args["payload"], dict):
+        payload_obj = dict(args["payload"])
+        if "arena_path" in payload_obj:
+            raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        if payload_obj.get("archive_path"):
+            payload_obj["archive_path"] = str(_confine_path(str(payload_obj["archive_path"])))
+        return prove_pip_bridge(
+            payload_obj,
+            python_min=python_min,
+            strict_record=strict_record,
+            use_rust=use_rust,
+        )
+    if not args.get("archive_path"):
+        raise ValueError("prove_pip_bridge requires 'payload' or 'archive_path'")
+    return prove_pip_bridge(
+        _confine_path(str(args["archive_path"])),
+        python_min=python_min,
+        strict_record=strict_record,
+        use_rust=use_rust,
+    )
+
+
+def _tool_prove_recipe_v1(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
+    raw_plats = args.get("platforms")
+    plats = [str(p) for p in raw_plats] if isinstance(raw_plats, list) else None
+    legacy = args.get("legacy_meta_yaml")
+    if isinstance(legacy, str):
+        legacy = _confine_optional_inline_path(legacy)
+    if isinstance(args.get("manifest"), dict):
+        source: dict[str, Any] | str | Path = dict(args["manifest"])
+    elif args.get("recipe_path"):
+        source = _confine_path(str(args["recipe_path"]))
+    elif args.get("recipe_yaml") is not None:
+        source = _confine_optional_inline_path(str(args["recipe_yaml"]))
+    else:
+        raise ValueError("prove_recipe_v1 requires 'manifest', 'recipe_path', or 'recipe_yaml'")
+    return prove_recipe_v1(
+        source,
+        legacy_meta_yaml=legacy,
+        platforms=plats,
+        use_rust=use_rust,
+    )
+
+
+def _tool_prove_clobber(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
+    if "arena_path" in args:
+        raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+    raw_pfx = args.get("prefix_files")
+    pfx = [str(x) for x in raw_pfx] if isinstance(raw_pfx, list) else None
+    raw_globs = args.get("ignore_globs")
+    globs = [str(x) for x in raw_globs] if isinstance(raw_globs, list) else None
+    if isinstance(args.get("manifest"), dict):
+        m_obj = dict(args["manifest"])
+        if "arena_path" in m_obj:
+            raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        if isinstance(m_obj.get("outputs"), list):
+            m_obj["outputs"] = [
+                str(_confine_path(str(x))) if isinstance(x, str) else x
+                for x in m_obj["outputs"]
+            ]
+        return prove_clobber(m_obj, prefix_files=pfx, ignore_globs=globs, use_rust=use_rust)
+    if isinstance(args.get("outputs"), list):
+        outs: list[Path | str] = [_confine_path(str(x)) for x in args["outputs"]]
+        return prove_clobber(outs, prefix_files=pfx, ignore_globs=globs, use_rust=use_rust)
+    raise ValueError("prove_clobber requires 'manifest' or 'outputs'")
+
+
+def _tool_prove_provenance(args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
+    if "arena_path" in args:
+        raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+    declared_license = str(args.get("declared_license") or "")
+    if isinstance(args.get("manifest"), dict):
+        m_obj = dict(args["manifest"])
+        if "arena_path" in m_obj:
+            raise ValueError("REJECTED_EXTERNAL_ARENA_PATH")
+        if m_obj.get("archive_path"):
+            m_obj["archive_path"] = str(_confine_path(str(m_obj["archive_path"])))
+        return prove_provenance(m_obj, declared_license=declared_license, use_rust=use_rust)
+    if not args.get("archive_path"):
+        raise ValueError("prove_provenance requires 'manifest' or 'archive_path'")
+    return prove_provenance(
+        _confine_path(str(args["archive_path"])),
+        declared_license=declared_license,
+        use_rust=use_rust,
+    )
+
+
 def _tool_doctor(_args: dict[str, Any], use_rust: bool) -> dict[str, Any]:
     return doctor_status(use_rust=use_rust)
 
@@ -778,6 +1006,11 @@ _TOOL_HANDLERS = {
     "pkg_probatio_prove_waves": _tool_prove_waves,
     "pkg_probatio_prove_script": _tool_prove_script,
     "pkg_probatio_bisect_builds": _tool_bisect_builds,
+    "pkg_probatio_prove_sysroot": _tool_prove_sysroot,
+    "pkg_probatio_prove_pip_bridge": _tool_prove_pip_bridge,
+    "pkg_probatio_prove_recipe_v1": _tool_prove_recipe_v1,
+    "pkg_probatio_prove_clobber": _tool_prove_clobber,
+    "pkg_probatio_prove_provenance": _tool_prove_provenance,
 }
 
 
@@ -797,7 +1030,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
             "id": req_id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": {"name": "pkg-probatio", "version": "0.2.0"},
+                "serverInfo": {"name": "pkg-probatio", "version": "0.3.0"},
                 "capabilities": {"tools": {}},
             },
         }
@@ -998,16 +1231,98 @@ def _self_test_calls(notary_manifest: dict[str, Any]) -> list[tuple[str, dict[st
                 "policy": "allow_q1",
             },
         ),
+        ("pkg_probatio_prove_sysroot", {"payload": {"members": [sample_member]}}),
+        (
+            "pkg_probatio_prove_pip_bridge",
+            {
+                "payload": {
+                    "members": [
+                        {
+                            "path": "site-packages/demo/__init__.py",
+                            "kind": "file",
+                            "mode": 0o644,
+                            "data_hex": b"x = 1\n".hex(),
+                        },
+                        {
+                            "path": "site-packages/demo-1.0.0.dist-info/METADATA",
+                            "kind": "file",
+                            "mode": 0o644,
+                            "data_hex": (
+                                b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n".hex()
+                            ),
+                        },
+                        {
+                            "path": "site-packages/demo-1.0.0.dist-info/WHEEL",
+                            "kind": "file",
+                            "mode": 0o644,
+                            "data_hex": (
+                                b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+                            ).hex(),
+                        },
+                        {
+                            "path": "site-packages/demo-1.0.0.dist-info/RECORD",
+                            "kind": "file",
+                            "mode": 0o644,
+                            "data_hex": b"".hex(),
+                        },
+                    ],
+                    "conda_name": "demo",
+                    "conda_subdir": "noarch",
+                    "conda_noarch": "python",
+                    "conda_depends": ["python >=3.10"],
+                },
+                "strict_record": False,
+            },
+        ),
+        (
+            "pkg_probatio_prove_recipe_v1",
+            {
+                "recipe_yaml": (
+                    "schema_version: 1\npackage:\n  name: demo\n  version: 1.0.0\n"
+                    "requirements:\n  run:\n    - zlib >=1.2\n"
+                )
+            },
+        ),
+        (
+            "pkg_probatio_prove_clobber",
+            {"manifest": {"outputs": [{"name": "demo", "members": [sample_member]}]}},
+        ),
+        (
+            "pkg_probatio_prove_provenance",
+            {
+                "manifest": {
+                    "declared_license": "MIT",
+                    "members": [
+                        sample_member,
+                        {
+                            "path": "info/licenses/LICENSE",
+                            "kind": "file",
+                            "mode": 0o644,
+                            "data_hex": (
+                                b"MIT License\n\n"
+                                b"Permission is hereby granted, free of charge, to any person "
+                                b"obtaining a copy of this software.\n"
+                            ).hex(),
+                        },
+                    ],
+                }
+            },
+        ),
     ]
 
 
 def run_self_test() -> int:
-    """Exercise initialize, tools/list, and all 12 MCP tools within <= 8,000 chars."""
+    """Exercise initialize, tools/list, and all 17 MCP tools within <= 8,000 chars."""
     init_r = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     list_r = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = list_r["result"]["tools"]
+    tools_wire = json.dumps(list_r, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     calls = _self_test_calls(_self_test_notary_fixture())
-    all_ok = init_r["result"]["serverInfo"]["name"] == "pkg-probatio" and len(tools) == 12
+    all_ok = (
+        init_r["result"]["serverInfo"]["name"] == "pkg-probatio"
+        and len(tools) == 17
+        and len(tools_wire) <= MAX_WIRE_CHARS
+    )
     for idx, (tname, targs) in enumerate(calls, start=3):
         resp = handle_request(
             {

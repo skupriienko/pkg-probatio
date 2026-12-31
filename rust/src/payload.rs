@@ -8,13 +8,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use crate::archive::{
-    derive_conda_metadata, load_archive_from_path, verify_conda_variant_witness, ArchiveLoadError,
-    DEFAULT_SYS_ALLOWLIST, MAX_ARCHIVE_MEMBERS,
+    derive_conda_metadata, format_bomb_hint, load_archive_from_path, verify_conda_variant_witness,
+    ArchiveLoadError, DEFAULT_SYS_ALLOWLIST, MAX_ARCHIVE_MEMBERS,
 };
 use crate::json::{as_arr, as_bool, as_int, as_str, as_str_vec, to_canonical_json, JsonVal};
 use crate::sha256::{hex_decode, sha256_hex};
 
-const DEFAULT_MAX_ARCHIVE_BYTES: usize = 67_108_864;
+const DEFAULT_MAX_ARCHIVE_BYTES: usize = 536_870_912;
 const DEFAULT_MAX_EXPANSION_RATIO: usize = 32;
 const HARD_MAX_ARCHIVE_BYTES: usize = 1_073_741_824;
 const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
@@ -1115,6 +1115,14 @@ fn handle_direct_archive_path(obj: &BTreeMap<String, JsonVal>, archive_path: &st
             };
             let mut w = BTreeMap::new();
             w.insert("detail".to_string(), JsonVal::Str(detail));
+            w.insert(
+                "hint".to_string(),
+                JsonVal::Str(format_bomb_hint(max_archive_bytes)),
+            );
+            w.insert(
+                "max_archive_bytes".to_string(),
+                JsonVal::Int(max_archive_bytes as i64),
+            );
             return finalize_payload_response(&ctx, "BLACK", "BLACK_DECOMPRESSION_BOMB", "", w);
         }
         Err(ArchiveLoadError::Escape {
