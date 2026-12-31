@@ -14,6 +14,7 @@ from typing import Any
 
 from pkg_probatio.contracts import (
     MAX_STDIN_BYTES,
+    canonical_json,
     finalize_receipt,
     invariant_contract,
     rule_contract,
@@ -21,6 +22,8 @@ from pkg_probatio.contracts import (
     sha256_text,
 )
 from pkg_probatio.rust_bridge import invoke_kernel, register_python_fallback
+
+RECEIPT_SCHEMA_VERSION = "probatio-receipt/v2"
 
 CANONICAL_STAGES: tuple[str, ...] = (
     "RECIPE_SOLVED",
@@ -317,9 +320,13 @@ def _make_notary_resp(
     tar_root: str,
     chain_head: str,
     witness: dict[str, Any],
+    *,
+    input_sha256: str,
 ) -> dict[str, Any]:
     return finalize_receipt(
         {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "input_sha256": input_sha256,
             "verdict": verdict,
             "reason_code": reason_code,
             "vcs_merkle_root": vcs_root,
@@ -331,29 +338,46 @@ def _make_notary_resp(
 
 
 def _notarize_release_python_ir(ir: dict[str, Any]) -> dict[str, Any]:
-    vcs_entries = [dict(e) for e in ir.get("vcs_entries", [])]
-    tar_entries = [dict(e) for e in ir.get("tarball_entries", [])]
+    ir_canon = dict(ir)
+    ir_canon.setdefault("cmd", "notarize_release")
+    input_sha256 = sha256_text(canonical_json(ir_canon))
+    vcs_entries = [dict(e) for e in ir_canon.get("vcs_entries", [])]
+    tar_entries = [dict(e) for e in ir_canon.get("tarball_entries", [])]
     cw = _check_collisions_py(tar_entries)
     if cw is not None:
-        return _make_notary_resp("BLACK", "BLACK_ARCHIVE_PATH_COLLISION", "", "", "", cw)
+        return _make_notary_resp(
+            "BLACK", "BLACK_ARCHIVE_PATH_COLLISION", "", "", "", cw, input_sha256=input_sha256
+        )
     vcs_root = _compute_merkle_root_py(vcs_entries)
     tar_root = _compute_merkle_root_py(tar_entries)
     attested = {
         normalize_rel_path(str(k)): str(v)
-        for k, v in dict(ir.get("attested_codegen") or {}).items()
+        for k, v in dict(ir_canon.get("attested_codegen") or {}).items()
     }
     pw = _check_parity_py(vcs_entries, tar_entries, attested)
     if pw is not None:
         return _make_notary_resp(
-            "BLACK", "BLACK_XZ_TARBALL_PARITY_DIVERGENCE", vcs_root, tar_root, "", pw
+            "BLACK",
+            "BLACK_XZ_TARBALL_PARITY_DIVERGENCE",
+            vcs_root,
+            tar_root,
+            "",
+            pw,
+            input_sha256=input_sha256,
         )
-    chain_res = _verify_stage_links_py([dict(x) for x in ir.get("stage_links", [])])
+    chain_res = _verify_stage_links_py([dict(x) for x in ir_canon.get("stage_links", [])])
     if isinstance(chain_res, dict):
         return _make_notary_resp(
-            "BLACK", "BLACK_PROBATIO_CHAIN_BROKEN", vcs_root, tar_root, "", chain_res
+            "BLACK",
+            "BLACK_PROBATIO_CHAIN_BROKEN",
+            vcs_root,
+            tar_root,
+            "",
+            chain_res,
+            input_sha256=input_sha256,
         )
     h7, h8 = chain_res
-    return _verify_quorum_and_token_py(ir, vcs_root, tar_root, h7, h8)
+    return _verify_quorum_and_token_py(ir_canon, vcs_root, tar_root, h7, h8, input_sha256)
 
 
 def _is_distinct_two_principals(ap: dict[str, Any]) -> bool:
@@ -376,6 +400,7 @@ def _verify_quorum_and_token_py(
     tar_root: str,
     h7: str,
     h8: str,
+    input_sha256: str,
 ) -> dict[str, Any]:
     ap = dict(ir.get("approval") or {})
     if not ap:
@@ -386,6 +411,7 @@ def _verify_quorum_and_token_py(
             tar_root,
             h8,
             {"reason": "missing approval"},
+            input_sha256=input_sha256,
         )
     if not _is_distinct_two_principals(ap):
         return _make_notary_resp(
@@ -399,6 +425,7 @@ def _verify_quorum_and_token_py(
                 "approver_id": str(ap.get("approver_id", "")),
                 "reason": "SELF_APPROVAL_PROBATIO_SEMIPLENA",
             },
+            input_sha256=input_sha256,
         )
     src_ch, dst_ch = str(ap.get("src_channel", "")), str(ap.get("dst_channel", ""))
     if not _is_valid_channel_promotion(src_ch, dst_ch):
@@ -409,8 +436,9 @@ def _verify_quorum_and_token_py(
             tar_root,
             h8,
             {"src_channel": src_ch, "dst_channel": dst_ch},
+            input_sha256=input_sha256,
         )
-    return _verify_expiry_and_hmac_py(ir, ap, vcs_root, tar_root, h7, h8)
+    return _verify_expiry_and_hmac_py(ir, ap, vcs_root, tar_root, h7, h8, input_sha256)
 
 
 def _verify_expiry_and_hmac_py(
@@ -420,6 +448,7 @@ def _verify_expiry_and_hmac_py(
     tar_root: str,
     h7: str,
     h8: str,
+    input_sha256: str,
 ) -> dict[str, Any]:
     src_ch, dst_ch = str(ap.get("src_channel", "")), str(ap.get("dst_channel", ""))
     expiry, now = int(ap.get("expiry_epoch", 0)), int(ap.get("now_epoch", 0))
@@ -431,6 +460,7 @@ def _verify_expiry_and_hmac_py(
             tar_root,
             h8,
             {"expiry_epoch": expiry, "now_epoch": now},
+            input_sha256=input_sha256,
         )
     expected_sig = sign_approval_token(
         secret_key=str(ap.get("secret_key", "")),
@@ -452,6 +482,7 @@ def _verify_expiry_and_hmac_py(
             tar_root,
             h8,
             {"reason": "INVALID_OR_REPLAYED_SIGNATURE"},
+            input_sha256=input_sha256,
         )
     return _make_notary_resp(
         "WHITE",
@@ -460,6 +491,7 @@ def _verify_expiry_and_hmac_py(
         tar_root,
         h8,
         {"src_channel": src_ch, "dst_channel": dst_ch},
+        input_sha256=input_sha256,
     )
 
 
@@ -469,10 +501,11 @@ def _normalize_approval_keys(ap_raw: dict[str, Any]) -> dict[str, Any]:
     for role in ("builder", "approver"):
         fp_key = f"{role}_key_fp"
         raw_key = f"{role}_key"
-        if raw_key in ap_raw and fp_key not in ap_raw:
-            ap_raw[fp_key] = key_fingerprint(str(ap_raw.pop(raw_key)))
-        elif fp_key in ap_raw:
+        raw_val = ap_raw.pop(raw_key, None)
+        if fp_key in ap_raw:
             ap_raw[fp_key] = key_fingerprint(str(ap_raw[fp_key]))
+        elif raw_val is not None:
+            ap_raw[fp_key] = key_fingerprint(str(raw_val))
     return ap_raw
 
 

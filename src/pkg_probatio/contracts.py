@@ -13,6 +13,7 @@ MAX_ARCHIVE_BYTES = 67_108_864
 MAX_EXPANSION_RATIO = 32
 MAX_CONSTRAINTS = 2048
 MAX_WIRE_CHARS = 8000
+RECEIPT_SCHEMA_VERSION = "probatio-receipt/v2"
 
 F = TypeVar("F", bound=Callable[..., Any])
 

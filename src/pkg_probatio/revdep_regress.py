@@ -16,8 +16,11 @@ from pkg_probatio.contracts import (
     has_bidi_or_nul,
     invariant_contract,
     rule_contract,
+    sha256_text,
 )
 from pkg_probatio.rust_bridge import invoke_kernel, register_python_fallback
+
+RECEIPT_SCHEMA_VERSION = "probatio-receipt/v2"
 
 _AUDIT_ENV_KEYS: tuple[str, ...] = (
     "PYTHONPATH",
@@ -29,6 +32,38 @@ _AUDIT_ENV_KEYS: tuple[str, ...] = (
 )
 
 _SHELL_METACHARS: tuple[str, ...] = (";", "|", "&", "`", "$(", ">", "<", "\n")
+
+_BLOCKED_CLI_EXES: frozenset[str] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "env",
+        "xargs",
+        "sudo",
+        "su",
+        "nohup",
+        "timeout",
+        "perl",
+        "ruby",
+        "node",
+        "php",
+        "lua",
+        "awk",
+        "gawk",
+        "sed",
+        "find",
+    }
+)
 
 
 def _clean_prefix(path: str) -> str:
@@ -324,23 +359,28 @@ def probe_cli_surface(
 ) -> dict[str, Any]:
     """Safely probe a CLI binary with shell=False, stdin=DEVNULL, scrubbed env, and timeout."""
     args = [str(a) for a in argv]
-    if not args or any(has_bidi_or_nul(a) for a in args):
+    if not args or args[0].startswith("-") or any(has_bidi_or_nul(a) for a in args):
         return {"ok": False, "reason_code": "BLACK_UNSAFE_CLI_PROBE"}
     exe_base = os.path.basename(args[0]).lower()
-    if exe_base in ("sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell"):
+    if exe_base in _BLOCKED_CLI_EXES:
         return {"ok": False, "reason_code": "BLACK_UNSAFE_CLI_PROBE"}
+    if exe_base.startswith("python"):
+        for arg in args[1:]:
+            if arg in ("-c", "--command", "-m") or arg.startswith(("-c", "-m", "--command=")):
+                return {"ok": False, "reason_code": "BLACK_UNSAFE_CLI_PROBE"}
     if any(any(mc in a for mc in _SHELL_METACHARS) for a in args):
         return {"ok": False, "reason_code": "BLACK_UNSAFE_CLI_PROBE"}
     capped_timeout = min(max(timeout, 0.05), 5.0)
     sterile_env = {"LC_ALL": "C", "LANG": "C", "PATH": "/usr/bin:/bin"}
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603
             args,
             shell=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=sterile_env,
             timeout=capped_timeout,
+            close_fds=True,
             check=False,
         )  # nosec B603
     except subprocess.TimeoutExpired:
@@ -598,9 +638,13 @@ def _make_revdep_resp(
     reason_code: str,
     breaks: list[dict[str, str]],
     witness: dict[str, Any],
+    *,
+    input_sha256: str,
 ) -> dict[str, Any]:
     return finalize_receipt(
         {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "input_sha256": input_sha256,
             "verdict": verdict,
             "reason_code": reason_code,
             "breaks": breaks,
@@ -626,25 +670,31 @@ def _inspect_trace_item_py(
 
 
 def _prove_revdep_python_ir(ir: dict[str, Any]) -> dict[str, Any]:
-    src_real = str(ir.get("source_dir_real", ""))
-    inst_real = str(ir.get("installed_prefix_real", ""))
+    ir_canon = dict(ir)
+    ir_canon.setdefault("cmd", "prove_revdep")
+    input_sha256 = sha256_text(canonical_json(ir_canon))
+    src_real = str(ir_canon.get("source_dir_real", ""))
+    inst_real = str(ir_canon.get("installed_prefix_real", ""))
     inst_touches = 0
     has_resolved = False
-    for item in ir.get("trace_paths", []):
+    for item in ir_canon.get("trace_paths", []):
         shadow, is_res, touch = _inspect_trace_item_py(item, src_real, inst_real)
         if shadow is not None:
-            return _make_revdep_resp("BLACK", "BLACK_SHADOW_IMPORT", [], shadow)
+            return _make_revdep_resp(
+                "BLACK", "BLACK_SHADOW_IMPORT", [], shadow, input_sha256=input_sha256
+            )
         has_resolved = has_resolved or is_res
         inst_touches += touch
-    need_touch = has_resolved or bool(ir.get("require_installed_touch", False))
+    need_touch = has_resolved or bool(ir_canon.get("require_installed_touch", False))
     if inst_real and need_touch and inst_touches == 0:
         return _make_revdep_resp(
             "BLACK",
             "BLACK_UNTOUCHED_INSTALLED_PREFIX",
             [],
             {"installed_prefix_real": inst_real},
+            input_sha256=input_sha256,
         )
-    return _evaluate_bisim_py(ir, inst_touches)
+    return _evaluate_bisim_py(ir_canon, inst_touches, input_sha256)
 
 
 def _collect_revdep_breaks_py(
@@ -659,7 +709,11 @@ def _collect_revdep_breaks_py(
     return out
 
 
-def _evaluate_bisim_py(ir: dict[str, Any], inst_touches: int) -> dict[str, Any]:
+def _evaluate_bisim_py(
+    ir: dict[str, Any],
+    inst_touches: int,
+    input_sha256: str,
+) -> dict[str, Any]:
     prev = dict(ir.get("prev_surface") or {})
     cand = dict(ir.get("cand_surface") or {})
     bump = str(ir.get("semver_bump") or "minor")
@@ -671,6 +725,7 @@ def _evaluate_bisim_py(ir: dict[str, Any], inst_touches: int) -> dict[str, Any]:
             "BLACK_REVDEP_CONTRACT_BREAK",
             revdep_breaks,
             {"semver_bump": bump, "break_count": len(revdep_breaks)},
+            input_sha256=input_sha256,
         )
     self_breaks = diff_5planes("self_semver", prev, cand)
     if self_breaks and bump != "major":
@@ -679,12 +734,14 @@ def _evaluate_bisim_py(ir: dict[str, Any], inst_touches: int) -> dict[str, Any]:
             "BLACK_SEMVER_SURFACE_REGRESSION",
             self_breaks,
             {"semver_bump": bump, "break_count": len(self_breaks)},
+            input_sha256=input_sha256,
         )
     return _make_revdep_resp(
         "WHITE",
         "WHITE_STERILE_REVDEP_PROVEN",
         [],
         {"installed_touches": inst_touches, "semver_bump": bump},
+        input_sha256=input_sha256,
     )
 
 

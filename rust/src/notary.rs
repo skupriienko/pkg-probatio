@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use crate::json::{as_arr, as_bool, as_int, as_str, to_canonical_json, JsonVal};
 use crate::sha256::{constant_time_eq, hex_decode, hmac_sha256_hex, sha256_hex};
 
+pub const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
+
 pub const CANONICAL_STAGES: [&str; 8] = [
     "RECIPE_SOLVED",
     "ENV_ISOLATED",
@@ -244,8 +246,17 @@ fn finalize_notary(
     tar_root: &str,
     chain_head: &str,
     witness: BTreeMap<String, JsonVal>,
+    input_sha256: &str,
 ) -> JsonVal {
     let mut out = BTreeMap::new();
+    out.insert(
+        "schema_version".to_string(),
+        JsonVal::Str(RECEIPT_SCHEMA_VERSION.to_string()),
+    );
+    out.insert(
+        "input_sha256".to_string(),
+        JsonVal::Str(input_sha256.to_string()),
+    );
     out.insert("ok".to_string(), JsonVal::Bool(true));
     out.insert("verdict".to_string(), JsonVal::Str(verdict.to_string()));
     out.insert(
@@ -272,12 +283,21 @@ fn finalize_notary(
 }
 
 pub fn handle_notarize_release(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
+    let input_sha256 = sha256_hex(to_canonical_json(&JsonVal::Obj(obj.clone())).as_bytes());
     let vcs_entries = match parse_entries(obj, "vcs_entries") {
         Ok(v) => v,
         Err(e) => {
             let mut w = BTreeMap::new();
             w.insert("error".to_string(), JsonVal::Str(e));
-            return finalize_notary("BLACK", "BLACK_MALFORMED_NOTARY_IR", "", "", "", w);
+            return finalize_notary(
+                "BLACK",
+                "BLACK_MALFORMED_NOTARY_IR",
+                "",
+                "",
+                "",
+                w,
+                &input_sha256,
+            );
         }
     };
     let tar_entries = match parse_entries(obj, "tarball_entries") {
@@ -285,11 +305,27 @@ pub fn handle_notarize_release(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
         Err(e) => {
             let mut w = BTreeMap::new();
             w.insert("error".to_string(), JsonVal::Str(e));
-            return finalize_notary("BLACK", "BLACK_MALFORMED_NOTARY_IR", "", "", "", w);
+            return finalize_notary(
+                "BLACK",
+                "BLACK_MALFORMED_NOTARY_IR",
+                "",
+                "",
+                "",
+                w,
+                &input_sha256,
+            );
         }
     };
     if let Some(cw) = check_tarball_collisions(&tar_entries) {
-        return finalize_notary("BLACK", "BLACK_ARCHIVE_PATH_COLLISION", "", "", "", cw);
+        return finalize_notary(
+            "BLACK",
+            "BLACK_ARCHIVE_PATH_COLLISION",
+            "",
+            "",
+            "",
+            cw,
+            &input_sha256,
+        );
     }
     let vcs_root = compute_merkle_root(&vcs_entries);
     let tar_root = compute_merkle_root(&tar_entries);
@@ -302,9 +338,10 @@ pub fn handle_notarize_release(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
             &tar_root,
             "",
             pw,
+            &input_sha256,
         );
     }
-    verify_chain_and_quorum(obj, &vcs_root, &tar_root)
+    verify_chain_and_quorum(obj, &vcs_root, &tar_root, &input_sha256)
 }
 
 fn check_vcs_tarball_parity(
@@ -418,6 +455,7 @@ fn verify_chain_and_quorum(
     obj: &BTreeMap<String, JsonVal>,
     vcs_root: &str,
     tar_root: &str,
+    input_sha256: &str,
 ) -> JsonVal {
     let (h7, h8) = match verify_stage_links(as_arr(obj, "stage_links")) {
         Ok(pair) => pair,
@@ -429,6 +467,7 @@ fn verify_chain_and_quorum(
                 tar_root,
                 "",
                 w,
+                input_sha256,
             )
         }
     };
@@ -442,6 +481,7 @@ fn verify_chain_and_quorum(
             tar_root,
             &h8,
             w,
+            input_sha256,
         );
     };
     let builder_id = as_str(ap, "builder_id");
@@ -469,9 +509,10 @@ fn verify_chain_and_quorum(
             tar_root,
             &h8,
             w,
+            input_sha256,
         );
     }
-    check_channel_and_token(obj, ap, vcs_root, tar_root, &h7, &h8)
+    check_channel_and_token(obj, ap, vcs_root, tar_root, &h7, &h8, input_sha256)
 }
 
 fn check_channel_and_token(
@@ -481,6 +522,7 @@ fn check_channel_and_token(
     tar_root: &str,
     h7: &str,
     h8: &str,
+    input_sha256: &str,
 ) -> JsonVal {
     let src_ch = as_str(ap, "src_channel");
     let dst_ch = as_str(ap, "dst_channel");
@@ -497,6 +539,7 @@ fn check_channel_and_token(
                 tar_root,
                 h8,
                 w,
+                input_sha256,
             );
         }
     }
@@ -513,6 +556,7 @@ fn check_channel_and_token(
             tar_root,
             h8,
             w,
+            input_sha256,
         );
     }
     let msg = format!(
@@ -541,6 +585,7 @@ fn check_channel_and_token(
             tar_root,
             h8,
             w,
+            input_sha256,
         );
     }
     let mut w = BTreeMap::new();
@@ -553,5 +598,6 @@ fn check_channel_and_token(
         tar_root,
         h8,
         w,
+        input_sha256,
     )
 }

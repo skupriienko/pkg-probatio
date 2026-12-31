@@ -1,6 +1,6 @@
 [package]
 name = "pkg-probatio-worker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Serhii Kupriienko <61395455+skupriienko@users.noreply.github.com>"]
@@ -11,3 +11,8 @@ keywords = ["packaging", "reproducible", "supply-chain", "cross-compile", "mcp"]
 categories = ["command-line-utilities", "development-tools", "security"]
 
 [dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

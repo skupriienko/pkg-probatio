@@ -1,89 +1,156 @@
 # Architecture Specification
 
-`pkg-probatio` separates polyglot manifest normalization in Python 3.10+ from deterministic verification in Pure Safe Rust (`#![forbid(unsafe_code)]`, zero crates). Both backends run identical algorithms over canonical JSON IR and emit identical verdicts, witnesses, and `receipt_sha256` digests.
+`pkg-probatio` separates polyglot and Conda manifest normalization in Python 3.10-3.14 from deterministic verification in Pure Safe Rust (`#![forbid(unsafe_code)]`, zero external crates, zero `.unwrap()`/`.expect()` in production code, compiled with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Both backends run identical algorithms over canonical JSON IR and emit bit-for-bit identical deterministic `WHITE` pass / `BLACK` fail-closed verdicts, counterexample witnesses, and `probatio-receipt/v2` input-bound `receipt_sha256` digests.
 
 ## 1. Layered Module Topology
 
-The package maintains an acyclic import DAG with cyclomatic complexity at most 10 per function across Python and Rust:
+The package maintains a strictly acyclic 19-module import DAG across Python and Rust:
 
 ```text
-  contracts.py (<= 4 MiB guard, BiDi/NUL pre-gate, canonical JSON, SHA-256)
+  contracts.py (<= 4 MiB wire guard, BiDi/NUL pre-gate, canonical JSON, SHA-256, receipt/v2)
+       |
+       +----------------------------+----------------------------+
+       v                            v                            v
+  conda_adapter.py           zstd_codec.py               rust_bridge.py
+  (CBC, selectors,           (RFC 8878 Zstd:             (persistent --worker-loop
+   Jinja2 subset,             3.14+ stdlib fast path,     daemon + single-shot stdio
+   optional conda_build       3.10-3.13 Rust/pure         + scrubbed sterile env
+   .api.render hook)          RFC 8878 fallback)          + 1:1 Python fallback)
+       |                            |                            |
+       +------------------+---------+----------------------------+
+       |                  |                                      |
+       v                  v                                      v
+  Layer-3 Verification Engines (10 Python <-> Pure Safe Rust Provers):
+    1. recipe_galois.py   <-> rust/src/recipe.rs
+    2. payload_closure.py <-> rust/src/{payload,archive,zstd,inflate}.rs
+    3. build_autopsy.py   <-> rust/src/autopsy.rs
+    4. revdep_regress.py  <-> rust/src/revdep.rs
+    5. release_notary.py  <-> rust/src/notary.rs
+    6. dlopen_lattice.py  <-> rust/src/dlopen.rs
+    7. freethread_abi.py  <-> rust/src/freethread.rs
+    8. wave_pinch.py      <-> rust/src/wave_pinch.rs
+    9. script_hermetic.py <-> rust/src/script.rs
+   10. quotient_bisect.py <-> rust/src/quotient.rs
        |
        v
-  rust_bridge.py (shell=False stdio worker bridge + 1:1 Python fallback registry)
+  pipeline.py (certify_lifecycle 5-stage core + 5 optional provers -> 8-stage chain + v2 receipt)
        |
-       +--> recipe_galois.py   <--> rust/src/recipe.rs
-       +--> payload_closure.py <--> rust/src/payload.rs
-       +--> build_autopsy.py   <--> rust/src/autopsy.rs
-       +--> revdep_regress.py  <--> rust/src/revdep.rs
-       +--> release_notary.py  <--> rust/src/notary.rs
-                 |
-                 v
-            pipeline.py (certify_lifecycle 5-module -> 8-stage chain)
-                 |
-                 v
-            report.py (monochrome #000000/#FFFFFF ASCII, SVG, HTML5)
-                 |
-           +-----+-----+
-           v           v
-        cli.py    mcp_server.py (7 JSON-RPC 2.0 tools, <= 8,000-char wire cap)
+       v
+  report.py (monochrome #000000/#FFFFFF ASCII, SVG, HTML5 with CSP and escaping)
+       |
+   +---+-----------+
+   v               v
+  cli.py          mcp_server.py
+  (13 subcmds)    (12 JSON-RPC 2.0 tools, <= 8,000-char wire cap)
 ```
 
-## 2. Formal Invariants Across the Five Engines
+### 1.1 Persistent `--worker-loop` IPC (`rust/src/main.rs` + `rust_bridge.py`)
 
-### 2.1 GREEN Anchor: 3-Stratum Galois Closure and QuickXplain `MUS*` (`recipe_galois`)
+To eliminate per-invocation process spawn latency on batch workloads while keeping strict wire and process-isolation bounds:
 
-`normalize_recipe_manifest` compiles 16 package grammars into a 3-stratum interval hypergraph over `BUILD`, `HOST`, and `RUN`. Supported grammars cover `conda`, `rattler`, `nix`, `homebrew`, `deb`, `rpm`, `apk`, `pep517`, `cargo`, `npm`, `maven`, `cmake`, `meson`, `bazel`, `conan`, and `vcpkg`.
+- **Daemon Mode (`pkg-probatio-worker --worker-loop`)**: Reads newline-delimited canonical JSON lines from `BufReader<Stdin>`, enforces `MAX_STDIN_BYTES` (`4,194,304` bytes) per request line, validates BiDi/NUL safety, returns structured JSON error objects without crashing the loop, and flushes one canonical JSON line per response. Default no-arg single-shot stdio execution remains intact.
+- **Thread-Safe Client (`rust_bridge.py`)**: Guards a persistent `subprocess.Popen([worker, "--worker-loop"], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, close_fds=True, env=STERILE_ENV)` behind `threading.Lock`. Reads use non-blocking `selectors.DefaultSelector` timeout enforcement with a `16 MiB` stdout cap, kill and respawn automatically on timeout/EOF/framing desync, auto-restart whenever `(path, st_mtime_ns, st_size)` changes, and register `close_persistent_worker()` via `atexit`.
 
-For every target triple `tau` in `target_triples`, the solver verifies four algebraic conditions:
+## 2. Formal Invariants Across the Ten Verification Engines
 
-1. **Macro Totality**: Unexpanded template tokens (`{{ ... }}`, `${{ ... }}`, `%{...}`, `%lua:`, `environ.get`) fail closed as `BLACK_UNRESOLVED_MACRO`. Static selectors expand deterministically across every declared target triple.
-2. **Phantom `BUILD -> RUN` Disjointness**: Breadth-first reachability over non-allowlisted edges verifies `E(BUILD -> RUN) \ E_explicit = empty`.
-3. **Cross-Compilation Isolation**: Whenever `tau != build_triple`, the solver blocks `HOST -> BUILD` edges and `BUILD -> HOST` execution edges (`BLACK_CROSS_ARCH_HOST_IN_BUILD`).
-4. **Galois Closure and QuickXplain `MUS*`**: Each `HOST` `run_exports` entry injects lower and upper ABI bounds into `RUN`. Ecosystem-tagged version tuples `(epoch, segments, pre_rank, pre_label, pre_num)` block silent cross-scheme coercion. On conflict, QuickXplain isolates a Minimal Unsatisfiable Subset `MUS*` in `O(k log(n/k))` checks. Deleting any single clause from `MUS*` restores satisfiability.
+### 2.1 Engine 1: Conda Adapter, 4-Stratum Galois Closure, and QuickXplain `MUS*` (`conda_adapter` + `recipe_galois`)
 
-### 2.2 BLUE-1: Hermetic Archive Relocation and Binary Closure (`payload_closure`)
+#### Conda CBC and `meta.yaml` Adapter (`conda_adapter.py`)
 
-`load_archive_members` streams `.whl`, `.zip`, `.tar`, `.tar.gz`, `.tgz`, `.deb`, and `.conda` archives in 64 KiB blocks without disk writes:
+`conda_adapter.py` imports only the Python standard library and `pkg_probatio.contracts`. It converts raw Conda feedstocks into canonical IR without executing untrusted recipe code by default:
 
-- **Bomb and Escape Guards**: Decompression aborts mid-stream above 64 MiB or above a 32:1 expansion ratio (`BLACK_DECOMPRESSION_BOMB`). Path checks block root paths, drive letters, `..` segments, and archive-escaping links.
-- **Dual-Encoding and `.pyc` Scan**: The scanner checks slash and backslash variants of each build prefix in UTF-8 and UTF-16LE. It inspects both raw member bytes and inner `.pyc` zlib constant streams while skipping registered null-padded relocation slots.
-- **Bounds-Safe Binary Parsing**: Checked slice bounds parse 32-bit and 64-bit ELF `PT_DYNAMIC`, Mach-O `LC_LOAD_DYLIB`, and Windows PE `.idata` tables. Truncated headers return `BLACK_MALFORMED_BINARY_HEADER` with zero panics, and `UPX!` binaries return `BLACK_PACKED_BINARY`. Every dynamic need must match `Provided(A) U SysAllowlist U DeclaredRunExports`.
-- **Canonical Normal Form**: Verifies sorted entry order, `uid == 0`, `gid == 0`, `0644`/`0755` modes, `mtime <= source_date_epoch`, and manifest digests.
+- **Zero-`eval` Selector and Jinja2 Subset**: An indentation-aware YAML subset parser preserves `# [selector]` comments (including platform selectors inside `noarch` recipes so the purity gate catches them). A memoized (`lru_cache`) recursive-descent evaluator handles `# [selector]` predicates, `{% set %}`, `{% if/elif/else/endif %}`, `{% for %}`, string operators (`~`, `+`, `.replace`, `.split`, `.lower`), filters, `compiler()`, `stdlib()`, `cdt()`, `pin_subpackage()`, and `pin_compatible()`, bounded by `MAX_YAML_DEPTH = 32`, `MAX_EXPR_DEPTH = 48`, `MAX_JINJA_LOOP_ITERS = 256`, `MAX_RENDERED_BYTES = 4 MiB`, and `MAX_VARIANT_COMBINATIONS = 1,024`. Dynamic macros (`load_setup_py_data`, `load_file_regex`, unset `environ.get`) remain unexpanded so `recipe_galois` quarantines them fail-closed.
+- **Optional Offline `conda_build.api.render` Integration (`use_conda_build_api=True` / `--conda-build-api`)**: When `conda-build` is installed (zero PyPI dependency when absent), `render_conda_recipe` and `prove_recipe` accept recipe directories, `meta.yaml` files, raw YAML strings, and CBC paths/strings/dicts via an ephemeral `0700`/`0600` temp directory cleaned in `finally:`, suppressing stray stdout/stderr so `--json` CLI/MCP output stays pure JSON.
+- **CBC Matrix Expansion**: `load_conda_build_config` evaluates selectors, validates `zip_keys` lengths, and normalizes `pin_run_as_build`. `expand_conda_variants` expands zipped and independent axes deterministically. `convert_conda_matchspec` translates Conda specs like `"3.14.* *_cp314t"` into interval bounds (`>=3.14,<3.15`) plus `build_tags`.
 
-### 2.3 BLUE-2: Linear-Time Build-Log DAG and Dharmakirti *Trairupya* (`build_autopsy`)
+#### 4-Stratum Galois Solver (`recipe_galois.py` / `rust/src/recipe.rs`)
 
-`sanitize_build_log` runs a zero-regex `O(N)` character state machine. It strips ANSI CSI or OSC escapes and Unicode BiDi controls while counting stripped tokens. The line classifier collapses C++ template instantiation notes in `O(1)` time per line. It tracks per-job targets and links producer errors to downstream missing-artifact cascades so `in_degree == 0` nodes expose primary root causes.
+`normalize_recipe_manifest` compiles 16 package grammars (`conda`, `rattler`, `nix`, `homebrew`, `deb`, `rpm`, `apk`, `pep517`, `cargo`, `npm`, `maven`, `cmake`, `meson`, `bazel`, `conan`, `vcpkg`) into a 4-stratum interval hypergraph (`BUILD`, `HOST`, `RUN`, `RUN_CONSTRAINED`). Both Python and Rust expose strictly allowlisted `normalized_ir` keys before hashing.
 
-Across failing `S_fail` and passing `S_pass` CI matrix cells, the solver evaluates conjunctions `phi` of up to 3 literals:
+For every unit (top-level or each non-skipped entry in multi-output `outputs`) and target triple `tau`, the solver verifies:
 
-- **Contradiction Gate**: Identical coordinates in both `S_fail` and `S_pass` return `BLACK_NON_DETERMINISTIC_CELL`.
-- **Dharmakirti *Trairupya***: Candidate `phi` holds across all `S_fail` (*sapaksa*), matches zero `S_pass` (*vipaksa* empty), and has no valid proper subset.
-- **Taguchi Probe Synthesis**: Tied minimal conjunctions return `BLACK_CONFOUNDED_AXES`. The solver then synthesizes an unseen `probe_cell` that splits tied candidates at minimal Hamming distance.
+1. **Macro Totality**: Unexpanded template tokens fail closed as `BLACK_UNRESOLVED_MACRO`.
+2. **Dependency Cycles and Cross-Scheme Coercion**: Rejects cyclic edges (`BLACK_DEPENDENCY_CYCLE`) and conflicting version schemes on the same `(stratum, pkg)` (`BLACK_CROSS_SCHEME_COERCION`).
+3. **`noarch` Architecture Purity**: Rejects `has_compiler_macro=True`, compiled toolchain packages, and platform-specific selectors inside `noarch: python`/`generic` (`BLACK_NOARCH_ARCH_CONTAMINATION`).
+4. **Phantom `BUILD -> RUN` Disjointness and Cross-Compilation Isolation**: Verifies `E(BUILD -> RUN) \ E_explicit = empty` and blocks foreign-architecture `HOST -> BUILD` or `BUILD -> HOST` execution edges when `tau != build_triple` (`BLACK_CROSS_ARCH_HOST_IN_BUILD`).
+5. **Galois Closure (`strong`, `weak`, `noarch`) and `ignore_run_exports`**: `strong` exports from `BUILD` inject bounds into `HOST` and `RUN`; `weak` exports from `HOST` inject bounds into `RUN`; `ignore_run_exports` and `ignore_run_exports_from` suppress matching exports cleanly.
+6. **Zero-Clone QuickXplain `MUS*`, `RUN_CONSTRAINED`, and Cross-Stratum `HOST <-> RUN`**: Ecosystem-tagged version tuples evaluate same-stratum intervals (`BLACK_UNSATISFIABLE_INTERVALS`), `RUN_CONSTRAINED` compatibility (`BLACK_RUN_CONSTRAINED_CONFLICT`), and `HOST <-> RUN` overlap (`BLACK_CROSS_STRATUM_CONFLICT`). Index-slice QuickXplain (`PreparedClause`, `CmpOp`, `SatScratch`) isolates minimal `MUS*` in `O(k log(n/k))` checks without recursive deep clones.
+7. **Optional External `solver_facts` Verification**: Verifies caller-supplied solver resolutions against active stratum bounds (`BLACK_SOLVER_FACTS_UNSAT`) while keeping `witness["closure_proven"] = True` distinct from solver compatibility.
 
-### 2.4 BLUE-3: Sterile Arena and 5-Plane Revdep Bisimulation (`revdep_regress`)
+### 2.2 Engine 2: Native Archive/Codec Stack, Relocation, and Binary Closure (`zstd_codec` + `payload_closure`)
 
-`_collect_trace_paths` resolves `source_dir`, `installed_prefix`, `cwd`, `sys.path`, loader environment paths, `.pth` entries, and opened files via `os.path.realpath`. Any overlap with `realpath(source_dir)` or executable `import` hook inside a `.pth` file returns `BLACK_SHADOW_IMPORT`.
+- **Zero-Dependency RFC 1951/1950/1952 & RFC 8878 Codecs (`rust/src/inflate.rs`, `rust/src/zstd.rs`, `zstd_codec.py`)**: Pure Safe Rust DEFLATE/Zlib/Gzip/`.pyc` decompressor (`inflate.rs`) and RFC 8878 Zstandard decompressor (`zstd.rs`, with XXH64 checksums, header `Frame_Content_Size` and 128 MiB `Window_Descriptor` caps, and mid-stream bomb fuses). Python 3.14+ uses stdlib `compression.zstd` streaming; Python 3.10-3.13 dispatches to Rust (`cmd: "decompress_zstd"`) with `decompress_zstd_pure` fallback.
+- **Direct Rust `archive_path` Loading (`rust/src/archive.rs` + `rust/src/payload.rs`)**: Non-bz2/non-xz file paths (`.conda` v2, `.tar.zst`, `.tar.gz`/`.tgz`, `.tar` ustar/PAX/GNU, `.whl`/`.zip` with `RECORD`, `.deb`) stream directly inside Pure Safe Rust with zero Python unpacking and zero temp arena writes. Legacy `.tar.bz2`/`.tar.xz` and raw byte streams use atomic `0600` ephemeral arenas (`probatio_arena_*`, configurable up to `1 GiB`).
+- **Auto-Derived Conda Metadata & Precompiled BMH Prefix Scan**: Extracts `info/paths.json` digests and exact byte-offset `relocation_slots` (`prefix_placeholder` + `info/has_prefix`), maps `info/index.json` `depends` to shared-lib exports, selects `subdir`-aware system allowlists, precompiles Boyer-Moore-Horspool tables for UTF-8 and UTF-16LE slash/backslash prefix variants, and scans inner `.pyc` zlib streams.
+- **Intra-Archive `DT_SONAME`, `LC_ID_DYLIB`, and Symlink Closure**: Pre-pass harvests non-escaping file/symlink/hardlink basenames, ELF `DT_SONAME`, and Mach-O `LC_ID_DYLIB` before auditing ELF/Mach-O/PE dynamic imports (`BLACK_UNDECLARED_DYNAMIC_NEED`, `BLACK_MALFORMED_BINARY_HEADER`, `BLACK_PACKED_BINARY`).
+- **`"conda"` vs `"strict"` Normal-Form Profiles & Variant Verifier**: `"conda"` profile validates modes/order/mtime/digests and computes a mode-normalized `normal_form_sha256` matching the strict canonical quotient (`canonicalize_archive_with_receipt`). `verify_conda_artifact_variant` (`verify_variant=True`) catches empty packages, `noarch` compiled extensions, and `cp3XXt`/`cp3XX` layout mismatches (`BLACK_CONDA_VARIANT_LAYOUT_MISMATCH`).
 
-`diff_5planes` evaluates a reflexive, transitive simulation preorder across five contract planes:
+### 2.3 Engine 3: Linear `O(V)` Build Autopsy and Dharmakirti *Trairupya* (`build_autopsy`)
 
-1. **ABI**: ELF SONAME, symbol presence, `st_size` layout size, binding, type, and GNU `VERDEF` version tags.
-2. **CLI**: Subcommands, required flags, and exit codes, paired with `probe_cli_surface` (`shell=False`, `stdin=DEVNULL`, sterile environment, 5-second timeout).
-3. **Public API**: Qualified module export signatures.
-4. **pkg-config and CMake**: `.pc` flags, variables, and imported CMake targets.
-5. **Entrypoints**: Console script and plugin group targets.
+- **Five Diagnostic Grammars**: Zero-regex `O(N)` ANSI/BiDi sanitizer and line classifier covering C/C++/Rust/Make/Ninja, pip PEP 517 (`BackendUnavailable`, wheel-build wrappers), Python exceptions, Conda-Build errors, `LibMambaUnsatisfiableError` UTF-8 box-drawing conflict trees (`solver_conflicts`), and structured JSON `events`.
+- **Linear `O(V)` Root-DAG Filtering & Direct Rust `log_path` Windowing**: Single-pass producer map isolates `in_degree == 0` roots in linear time. Plain log files pass `log_path` directly to `rust/src/autopsy.rs` with `S_ISREG` checks, TOCTOU-safe `.take(max_log_bytes + 1)` (default 64 MiB), NUL rejection, and deterministic head+diagnostics+tail windowing under 4 MiB (`window_build_log`).
+- **Explicit `UNPARSED_LOG` & Taguchi Probes**: Distinguishes `WHITE_CLEAN_BUILD_LOG` (`build_succeeded=True`) from `BLACK` / `UNPARSED_LOG`. Across CI matrix cells, proves minimal *Trairupya* conjunctions (arity <= 3), rejects flaky contradictions (`BLACK_NON_DETERMINISTIC_CELL`), and synthesizes orthogonal `probe_cell` coordinates on `BLACK_CONFOUNDED_AXES`.
 
-### 2.5 BLUE-4: Anti-XZ Release Notary and `Probatio Plena` Quorum (`release_notary`)
+### 2.4 Engine 4: Sterile-Install Isolation and 5-Plane Revdep Bisimulation (`revdep_regress`)
 
-`notarize_release` guards promotion from source control to distribution channels:
+`_collect_trace_paths` resolves `source_dir`, `installed_prefix`, `cwd`, `sys.path`, loader env vars, `.pth` entries, and opened files via `os.path.realpath`, rejecting source-tree overlap or executable `.pth` `import` hooks (`BLACK_SHADOW_IMPORT`). `diff_5planes` bisimulates `abi` (SONAME, `st_size`, binding, type, GNU `VERDEF`), `cli` (paired with hardened `probe_cli_surface`), `api`, `pkgconfig_cmake`, and `entrypoints` against downstream consumer demands.
 
-- **Collision Gate**: Rejects duplicate paths, Unicode NFC/NFD collisions, and case-folded collisions (`BLACK_ARCHIVE_PATH_COLLISION`) before building Merkle trees.
-- **VCS-vs-Tarball Parity**: Compares every tarball member against the VCS tree. Default-deny rules block unattested `.m4`, `configure`, `Makefile*`, `CMakeLists.txt`, `build.rs`, `setup.py`, script, or binary blob divergences (`BLACK_XZ_TARBALL_PARITY_DIVERGENCE`). Only non-binary declarative metadata (`PKG-INFO`, `.git_archival.txt`, `.cargo_vcs_info.json`) or hash-pinned `attested_codegen` entries pass.
-- **8-Stage Hash Chain**: Verifies `H_k = SHA256(H_{k-1} | stage_k | payload_k)` across all 8 canonical lifecycle stages.
-- **Two-Principal Quorum**: Enforces `builder_id != approver_id`, `builder_key_fp != approver_key_fp`, monotonic channel order `local < staging < rc < stable`, and expiry bounds. Constant-time HMAC-SHA256 verification binds `(pkg_name, version, artifact_sha256, H_7, src_channel, dst_channel, expiry_epoch, approver_id, approver_key_fp)`.
+### 2.5 Engine 5: Anti-XZ Release Notary and `Probatio Plena` Quorum (`release_notary`)
 
-## 3. Wire Boundaries and Determinism
+Rejects duplicate, Unicode NFC/NFD, and case-folded path collisions (`BLACK_ARCHIVE_PATH_COLLISION`), enforces default-deny VCS-vs-tarball parity blocking unattested `.m4`, build-script, and binary divergences (`BLACK_XZ_TARBALL_PARITY_DIVERGENCE`), validates the 8-stage SHA-256 hash chain `H_1..H_8`, and verifies constant-time HMAC-SHA256 two-principal approval tokens (`builder_id != approver_id`, `builder_key_fp != approver_key_fp`).
 
-- **4 MiB Wire Fuse**: All entry points cap structured payloads and stdin streams at `4,194,304` bytes.
-- **8,000-Character MCP Ceiling**: `mcp_server._compact_wire_payload` compacts oversized tool responses below `8,000` characters while keeping `verdict` and `receipt_sha256`.
-- **Canonical Receipts**: Rust and Python serialize sorted compact ASCII JSON and compute identical FIPS 180-4 `receipt_sha256` digests.
+### 2.6 Engine 6: Dynamic-Loader & RPATH-Lattice Closure (`dlopen_lattice` / `rust/src/dlopen.rs`)
+
+Statically closes dynamic library loading across four artifact planes using a 4-level constant-folding lattice (`Bottom`, `Const(s)`, `PrefixSet(prefixes)`, `Top`):
+
+1. **Python Sources (`*.py`)**: Tracks local constants, tuple/list literal sets, and prefix concatenations/f-strings flowing into `ctypes.CDLL`/`WinDLL`/`PyDLL`/`OleDLL`, `LoadLibrary`, `find_library`, and `ffi.dlopen`.
+2. **C/C++/Rust Sources (`*.c`/`*.cc`/`*.cpp`/`*.h`/`*.rs`)**: Extracts arguments to `dlopen`, `dlmopen`, `LoadLibraryA/W/ExA/ExW`, and `Library::new`.
+3. **Compiled Binaries (ELF/Mach-O/PE)**: Inspects binaries importing `dlopen`/`dlmopen`/`_dlopen`/`LoadLibrary*`, extracting `DT_RPATH`/`DT_RUNPATH`/`LC_RPATH` and `.rodata`/`__cstring`/`.rdata` shared-library string literals (emitting `Top` if imported with zero static candidates).
+4. **`.pyc` Payloads**: Scans extracted inner zlib streams combining loader calls with shared-library literals.
+
+- **Hard Security Dominance Gate**: External `arena_path`, non-regular files, BiDi/NUL, archive bombs, link escapes, malformed binary headers, and `$ORIGIN`/`${ORIGIN}`/`@loader_path`/`@executable_path` RPATH entries escaping the archive root (`BLACK_RPATH_ESCAPE`) always fail closed and cannot be bypassed by `dlopen_allowlist` or `allow_top_patterns`. Unresolved concrete candidates return `BLACK_SHADOW_DEP_UNDECLARED`, unallowlisted `Top` returns `BLACK_UNBOUNDED_DYNAMIC_LOAD`, else `WHITE_DLOPEN_CLOSED`.
+
+### 2.7 Engine 7: Python Free-Threaded ABI & Lock-Order Safety (`freethread_abi` / `rust/src/freethread.rs`)
+
+Audits free-threaded Python packages (`cp313t`/`cp314t`/`cp315t`) identically in Python and Pure Safe Rust across four planes:
+
+1. **ABI & Layout Alignment**: Rejects GIL extension tags or `lib/python3.XX/site-packages` inside free-threaded targets (`BLACK_FREETHREAD_LAYOUT_MISMATCH`) and blocks `abi3` extensions unless tagged `abi3t` with `allow_pep803_abi3t=True` (`BLACK_FREETHREAD_ABI3_INCOMPATIBLE`).
+2. **C-Extension GIL Slot & Legacy API Audit**: Rejects legacy GIL APIs (`PyEval_InitThreads`, `PyEval_AcquireLock`, `PyEval_ReleaseLock` -> `BLACK_FREETHREAD_LEGACY_GIL_API`) and requires either `PyUnstable_Module_SetGIL` or PEP 489/703 `PyModuleDef_Slot` `{slot=4 (Py_mod_gil), value=1 (Py_MOD_GIL_NOT_USED)}` without `{slot=4, value=0}` (`BLACK_FREETHREAD_GIL_FALLBACK`).
+3. **Borrowed-Reference C-API Check**: Flags unmitigated `PyDict_GetItem*`, `PyList_GetItem`, `PyTuple_GetItem`, and `PyWeakref_GetObject` unless paired with PEP 703 critical-section/strong-ref APIs (`PyCriticalSection_Begin`, `PyDict_GetItemRef`, `PyMutex_Lock`) or `allow_borrowed_ref_apis=True` (`BLACK_UNSAFE_BORROWED_REF`).
+4. **Lock-Across-Import Analyzer**: Deterministic indentation/token analyzer (identical in Python and Rust without version-dependent AST dumps) detecting `import`, `from ... import`, `importlib.import_module`, `__import__`, or same-file importing helpers inside `with <lock>:` or `<lock>.acquire()..release()` scopes (`BLACK_LOCK_ACROSS_IMPORT_HAZARD`).
+
+### 2.8 Engine 8: Multi-Recipe Build-Wave & `run_exports` Fixed-Point Pinch (`wave_pinch` / `rust/src/wave_pinch.rs`)
+
+Validates whole multi-recipe buildouts (directories of `meta.yaml` feedstocks, lists, or manifests up to `MAX_BUILDOUT_RECIPES = 1,024` -> `BLACK_WAVE_BUDGET_EXCEEDED`):
+
+- Rejects duplicate output producers (`BLACK_DUPLICATE_OUTPUT_PRODUCER`).
+- Builds intra-buildout dependency graphs (honoring `bootstrap_seeds` to break intentional bootstrap cycles), catches cycles with lexicographically minimal cycle witnesses (`BLACK_BUILDOUT_CYCLE`), and stratifies into deterministic sorted Kahn parallel waves (`waves: list[list[str]]`).
+- Runs monotone least-fixed-point propagation of `strong`/`weak`/`noarch` `run_exports` and shared upstream host-to-run constraints across waves (honoring `ignore_run_exports`/`ignore_run_exports_from`), invoking QuickXplain to isolate `BLACK_TRANSITIVE_RUN_EXPORTS_PINCH` with `pinched_recipe`, `pinched_package`, `wave_index`, `propagation_chain`, and `mus`.
+- Optionally enforces paired `cp3XX` (`XX >= 13`) -> `cp3XXt` variant coverage across the buildout (`require_freethread_pairs=True` -> `BLACK_MISSING_FREETHREAD_WAVE_PAIR`), else `WHITE_WAVES_PINCH_FREE`.
+
+### 2.9 Engine 9: Build-Script Hermeticity (`script_hermetic` / `rust/src/script.rs`)
+
+Runs a zero-regex `O(N)` quote- and comment-aware tokenizer across POSIX `build.sh`, Windows `bld.bat`, and inline `meta.yaml` `build.script` commands (bounded at `MAX_SCRIPT_BYTES = 1,048,576` bytes with `S_ISREG` guards), evaluating five planes in strict priority order:
+
+1. `CWE78_AND_SECRET_HYGIENE` (`BLACK_SCRIPT_UNSAFE_EVAL_OR_SECRET`): `eval`, unquoted destructive `rm -rf /` or `rm -rf $VAR/`, bare `env`/`printenv`, or echoing secret variable names.
+2. `OFFLINE_NETWORK_HERMETICITY` (`BLACK_SCRIPT_NETWORK_EGRESS`, unless `allow_network=True`): `curl`/`wget`/`aria2c`/`git clone|fetch|pull`/`Invoke-WebRequest`, `pip install` missing `--no-deps` + (`--no-build-isolation` or `--no-index`), online `cargo`/`npm`/`yarn`/`pnpm`/`go` invocations.
+3. `PIPE_DEADLOCK_AND_BUFFERED_RUNNER` (`BLACK_SCRIPT_PIPE_DEADLOCK_RISK`): `conda run` without `--no-capture-output`, single-process bidirectional `mkfifo` without backgrounding, or `.wait()` before reading piped stdout/stderr.
+4. `BUILD_PREFIX_QUARANTINE` (`BLACK_SCRIPT_BUILD_PREFIX_LEAK`): copying/linking from `$BUILD_PREFIX`/`%BUILD_PREFIX%` into `$PREFIX`/`$SP_DIR` or embedding `$BUILD_PREFIX` in `-Wl,-rpath`/`INSTALL_RPATH`.
+5. `FAIL_CLOSED_EXIT_DISCIPLINE` (`BLACK_SCRIPT_FAIL_OPEN`): POSIX pipelines without `pipefail`, multi-command scripts without `set -e`, `|| true` masking primary build commands, or Windows `bat` build commands lacking `if errorlevel 1 exit` / `|| exit /b`.
+
+### 2.10 Engine 10: 4-Stratum Quotient-Normal-Form Dual-Build Bisector (`quotient_bisect` / `rust/src/quotient.rs`)
+
+Compares two builds (`left` and `right`, preserving untouched `raw_sha256_left` and `raw_sha256_right`) across a strictly idempotent (`Q_k(Q_k(A)) == Q_k(A)`) 4-stratum quotient tower (`project_quotient_stratum`):
+
+- **`Q0`**: Raw container SHA-256.
+- **`Q1`**: Sorted member paths, `uid=gid=mtime=0`, normalized modes (`0o777` symlink, `0o755` executable, `0o644` regular).
+- **`Q2`**: `Q1` plus UTF-8/UTF-16LE build prefixes and Conda `prefix_placeholder` normalized to `<PROBATIO_BUILD_ROOT>`, `.pyc` `[4..16]` PEP 552 header zeroed (bytecode `[16..]` verbatim), ELF `.debug_*`/`.zdebug_*`/`.gnu_debuglink`/`.note.gnu.build-id`/`.comment` zeroed, PE COFF `TimeDateStamp` & `CheckSum` zeroed, Mach-O `__DWARF` & `LC_UUID` (plus `LC_CODE_SIGNATURE` when `ignore_code_signatures=True`) zeroed.
+- **`Q3`**: `Q2` plus Conda `info/{index,about,paths}.json` volatile timestamp normalization and canonical semantic section digest projection (ELF `SHF_ALLOC` excluding build-id/comment, PE `.text`/`.rdata`/`.data`/`.idata`/`.edata`, Mach-O `__TEXT,*`/`__DATA*,*`), guaranteeing 0% tamper leakage on any 1-byte code/data/bytecode mutation.
+
+Balanced binary SHA-256 Merkle trees at `Q1..Q3` run top-down `O(log2 N)` bisection (`bisection_steps <= ceil(log2(max(N, 1))) + 1`) to isolate `(equivalent_at_stratum, divergence_stratum, cause_class, member_path, section_name, first_divergent_offset, bisection_steps)` and evaluate `policy` (`strict_q0`, `allow_q1`, `allow_q2`, `semantic_q3`) into `WHITE_REPRODUCIBLE_AT_Q0..Q3` or `BLACK_REPRODUCIBILITY_DIVERGENCE`.
+
+## 3. Wire Boundaries, Input-Bound Receipts (`probatio-receipt/v2`), and Determinism
+
+- **4 MiB JSON Wire Fuse + Direct Rust File Streaming**: The persistent Rust worker stdio boundary and MCP server cap JSON envelopes at `4,194,304` bytes. Archive and log provers (`prove_payload`, `prove_dlopen`, `prove_freethread`, `bisect_builds`, `autopsy_build`) pass file paths directly to Rust (`archive_path` / `log_path`), while legacy `.tar.bz2`/`.tar.xz` and raw byte streams use atomic `0600` ephemeral files (`probatio_arena_*` / `probatio_qarc_*`, up to 1 GiB configurable).
+- **8,000-Character MCP Ceiling**: `mcp_server._compact_wire_payload` compacts oversized tool responses across all 12 tools below `8,000` characters while retaining `schema_version`, `input_sha256`, `verdict`, `reason_code`, `receipt_sha256`, and engine-specific summary keys.
+- **Input-Bound `probatio-receipt/v2`**: All 10 engines and `certify_lifecycle` embed `"schema_version": "probatio-receipt/v2"` and `"input_sha256"` (plus `"artifact_sha256"` on archive/notary checks) before hashing `receipt_sha256`. Default 5-stage `certify_lifecycle` bundles preserve bit-for-bit identical digests while optional `dlopen`, `freethread`, `waves`, `script`, and `bisect` stages fold cleanly into extended lifecycle proofs.

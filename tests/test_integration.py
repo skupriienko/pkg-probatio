@@ -151,12 +151,12 @@ def test_cli_all_7_subcommands_rust_and_no_rust(
         assert svg_txt.startswith("<svg ")
 
 
-def test_mcp_server_7_tools_and_8k_wire_compaction(
+def test_mcp_server_12_tools_and_8k_wire_compaction(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert run_self_test() == 0
     self_out = json.loads(capsys.readouterr().out)
-    assert self_out == {"ok": True, "tools": 7}
+    assert self_out == {"ok": True, "tools": 12}
 
     list_resp = handle_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
     names = [t["name"] for t in list_resp["result"]["tools"]]
@@ -168,6 +168,11 @@ def test_mcp_server_7_tools_and_8k_wire_compaction(
         "pkg_probatio_notarize_release",
         "pkg_probatio_certify_lifecycle",
         "pkg_probatio_doctor",
+        "pkg_probatio_prove_dlopen",
+        "pkg_probatio_prove_freethread",
+        "pkg_probatio_prove_waves",
+        "pkg_probatio_prove_script",
+        "pkg_probatio_bisect_builds",
     ]
 
     # Force a huge autopsy response (> 8,000 chars raw) to verify <= 8,000 char wire compaction.

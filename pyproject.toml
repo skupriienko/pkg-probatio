@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pkg-probatio"
-version = "0.1.0"
-description = "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover: 3-stratum BUILD/HOST/RUN Galois MUS solver, binary archive relocation & symbol-closure auditor, CI build-log autopsy, sterile revdep bisimulator, and anti-XZ notary."
+version = "0.2.0"
+description = "Zero-dependency Python and Pure Safe Rust universal polyglot package-building prover with Conda-build support and 10 static provers: recipe Galois MUS, archive relocation and symbol closure, CI build-log autopsy, sterile revdep bisimulation, release notary, dynamic-loader RPATH lattice, free-threaded Python ABI, multi-recipe build-wave pinch, build-script hermeticity, and quotient reproducibility bisection."
 readme = "README.md"
 authors = [
     { name = "Serhii Kupriienko", email = "61395455+skupriienko@users.noreply.github.com" }
@@ -41,6 +41,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Topic :: Security",
     "Topic :: Software Development :: Build Tools",
@@ -90,7 +91,12 @@ target-version = "py310"
 cache-dir = "/tmp/pkg-probatio-ruff-cache"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S603"]
+"examples/**" = ["S101", "S105", "S106"]
+"benchmarks/**" = ["S101", "S105", "S106"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["pkg_probatio"]

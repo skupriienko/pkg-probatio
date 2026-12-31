@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::json::{as_arr, as_bool, as_int, as_str, as_str_vec, to_canonical_json, JsonVal};
 use crate::sha256::sha256_hex;
 
+pub const RECEIPT_SCHEMA_VERSION: &str = "probatio-receipt/v2";
+
 fn clean_prefix(p: &str) -> String {
     let norm = p.replace('\\', "/");
     if norm == "/" {
@@ -325,8 +327,17 @@ fn finalize_revdep(
     reason_code: &str,
     breaks: Vec<JsonVal>,
     witness: BTreeMap<String, JsonVal>,
+    input_sha256: &str,
 ) -> JsonVal {
     let mut out = BTreeMap::new();
+    out.insert(
+        "schema_version".to_string(),
+        JsonVal::Str(RECEIPT_SCHEMA_VERSION.to_string()),
+    );
+    out.insert(
+        "input_sha256".to_string(),
+        JsonVal::Str(input_sha256.to_string()),
+    );
     out.insert("ok".to_string(), JsonVal::Bool(true));
     out.insert("verdict".to_string(), JsonVal::Str(verdict.to_string()));
     out.insert(
@@ -364,6 +375,7 @@ fn inspect_trace_entry(
 }
 
 pub fn handle_prove_revdep(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
+    let input_sha256 = sha256_hex(to_canonical_json(&JsonVal::Obj(obj.clone())).as_bytes());
     let src_real = as_str(obj, "source_dir_real");
     let inst_real = as_str(obj, "installed_prefix_real");
     let mut inst_touches: i64 = 0;
@@ -375,7 +387,15 @@ pub fn handle_prove_revdep(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
                     has_resolved_trace |= is_res;
                     inst_touches += touch;
                 }
-                Err(w) => return finalize_revdep("BLACK", "BLACK_SHADOW_IMPORT", Vec::new(), w),
+                Err(w) => {
+                    return finalize_revdep(
+                        "BLACK",
+                        "BLACK_SHADOW_IMPORT",
+                        Vec::new(),
+                        w,
+                        &input_sha256,
+                    );
+                }
             }
         }
     }
@@ -386,12 +406,22 @@ pub fn handle_prove_revdep(obj: &BTreeMap<String, JsonVal>) -> JsonVal {
             "installed_prefix_real".to_string(),
             JsonVal::Str(inst_real.to_string()),
         );
-        return finalize_revdep("BLACK", "BLACK_UNTOUCHED_INSTALLED_PREFIX", Vec::new(), w);
+        return finalize_revdep(
+            "BLACK",
+            "BLACK_UNTOUCHED_INSTALLED_PREFIX",
+            Vec::new(),
+            w,
+            &input_sha256,
+        );
     }
-    evaluate_surface_bisimulation(obj, inst_touches)
+    evaluate_surface_bisimulation(obj, inst_touches, &input_sha256)
 }
 
-fn evaluate_surface_bisimulation(obj: &BTreeMap<String, JsonVal>, inst_touches: i64) -> JsonVal {
+fn evaluate_surface_bisimulation(
+    obj: &BTreeMap<String, JsonVal>,
+    inst_touches: i64,
+    input_sha256: &str,
+) -> JsonVal {
     let empty = BTreeMap::new();
     let prev = get_sub_obj(obj, "prev_surface").unwrap_or(&empty);
     let cand = get_sub_obj(obj, "cand_surface").unwrap_or(&empty);
@@ -418,7 +448,13 @@ fn evaluate_surface_bisimulation(obj: &BTreeMap<String, JsonVal>, inst_touches: 
             "break_count".to_string(),
             JsonVal::Int(revdep_breaks.len() as i64),
         );
-        return finalize_revdep("BLACK", "BLACK_REVDEP_CONTRACT_BREAK", revdep_breaks, w);
+        return finalize_revdep(
+            "BLACK",
+            "BLACK_REVDEP_CONTRACT_BREAK",
+            revdep_breaks,
+            w,
+            input_sha256,
+        );
     }
     let self_breaks = diff_5planes("self_semver", prev, cand);
     if !self_breaks.is_empty() && bump != "major" {
@@ -431,7 +467,13 @@ fn evaluate_surface_bisimulation(obj: &BTreeMap<String, JsonVal>, inst_touches: 
             "break_count".to_string(),
             JsonVal::Int(self_breaks.len() as i64),
         );
-        return finalize_revdep("BLACK", "BLACK_SEMVER_SURFACE_REGRESSION", self_breaks, w);
+        return finalize_revdep(
+            "BLACK",
+            "BLACK_SEMVER_SURFACE_REGRESSION",
+            self_breaks,
+            w,
+            input_sha256,
+        );
     }
     let mut w = BTreeMap::new();
     w.insert(
@@ -442,5 +484,11 @@ fn evaluate_surface_bisimulation(obj: &BTreeMap<String, JsonVal>, inst_touches: 
         "semver_bump".to_string(),
         JsonVal::Str(bump.to_string()),
     );
-    finalize_revdep("WHITE", "WHITE_STERILE_REVDEP_PROVEN", Vec::new(), w)
+    finalize_revdep(
+        "WHITE",
+        "WHITE_STERILE_REVDEP_PROVEN",
+        Vec::new(),
+        w,
+        input_sha256,
+    )
 }

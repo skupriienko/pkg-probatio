@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -16,6 +20,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -41,12 +47,21 @@ jobs:
 
       - name: Lint, type check, and security scan
         run: |
-          ruff check src tests
+          ruff check src tests examples benchmarks
           mypy --strict src
           bandit -q -r src
 
       - name: Run 5-tier test suite
         run: pytest -W error -q
+
+      - name: Run examples
+        run: |
+          for ex in examples/*.py; do
+            python "$ex"
+          done
+
+      - name: Run Rust-vs-Python benchmark quick check
+        run: python benchmarks/bench_rust_vs_python.py --quick
 
       - name: Run MCP server self-test
         run: pkg-probatio-mcp --self-test

@@ -6,12 +6,15 @@ metadata:
   archetype: oss-rust-hybrid
   description: >-
     Zero-dependency Python and Pure Safe Rust universal polyglot package-building
-    prover: 3-stratum BUILD/HOST/RUN Galois MUS solver, binary archive relocation
-    & symbol-closure auditor, CI build-log autopsy, sterile revdep bisimulator,
-    and anti-XZ notary.
+    prover with Conda-build support and 10 static provers: recipe Galois MUS,
+    archive relocation and symbol closure, CI build-log autopsy, sterile revdep
+    bisimulation, release notary, dynamic-loader RPATH lattice, free-threaded
+    Python ABI, multi-recipe build-wave pinch, build-script hermeticity, and
+    quotient reproducibility bisection.
   tags:
     - build-systems
     - ci-cd
+    - conda
     - cross-compilation
     - deterministic
     - formal-verification
@@ -23,6 +26,7 @@ metadata:
     - reproducible-builds
     - rust
     - software-supply-chain
+    - static-analysis
     - zero-dependency
   private_quarantined: false
   allow_public_release: true
